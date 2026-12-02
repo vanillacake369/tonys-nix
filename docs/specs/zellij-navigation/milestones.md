@@ -15,5 +15,20 @@ native 왕복 후보와 전역 전환을 각각 평가한 근거는 [M1 결과](
 기록한다. 전환 게이트를 통과하기 전에는 표시와 미리보기처럼 독립 검증이 가능한
 범위에서 진행한다.
 
-M2의 목록 우선 표시, 미리보기, 전역 탭·pane 조회는 [기능·성능 검증과 핸즈온](m2-preview-results.md)에
+M2의 기본 미리보기와 전역 탭·pane 조회는 [기능·성능 검증과 핸즈온](m2-preview-results.md)에
 기록했다. 전역 전환과 Manager 진입점의 client 귀속은 M2의 남은 선행 조건이다.
+
+### M3 착수 검토
+
+1. 합성 OSC 7501로 V6 상태 수집을 시작할 수 있다. 실제 0.46.0의 격리 세션에서
+   `attention.enabled=false` 상태로 `program_status`가 `Working`, `Blocked/Permission`, `Idle`을
+   받았다. 작업 ID의 `Done`은 pane 전체 상태와 별개였고, `clear`는 상태를 비웠으며
+   일반 bell은 `program_status`를 추가하지 않았다. Claude Code 2.1.326, Codex CLI
+   0.169.0, Kiro CLI 3.6.2의 설치 버전을 확인했다. 실제 앱별 상태 전이는 V6에 남아 있다.
+2. V6a/P6의 `Alt+a → s` 메뉴와 조회·취소는 이동 계약 없이 검증할 수 있다. 첫 키는
+   상태 조회 0회와 p95 150ms 이하, 둘째 키는 P1 pane 목록 예산을 통과해야 한다.
+   상태 신호가 없는 행은 미확인으로 표시한다. 온전한 V6의 다른 세션 Enter는 M1에서
+   남은 호출 client·세션 인스턴스·pane 검증이 선행 조건이다.
+3. V8은 `attention`을 켠 격리 설정에서 시작한다. 상태창을 닫은 채 다른 세션의
+   `working → done → idle`을 보내고, 내장 Inbox의 미확인 유지와 같은 client에서의
+   목적지 이동을 확인한다. 내장 표시로 놓치는 조건이 재현되면 이벤트 보강을 평가한다.
