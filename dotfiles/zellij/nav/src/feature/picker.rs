@@ -1,11 +1,19 @@
 use crate::domain::{Target, TargetKind};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
-pub trait PickerPort {
+pub trait PickerPort: Sync {
     fn current_session(&self) -> Option<String>;
-    fn active_sessions(&self) -> Vec<String>;
-    fn tabs(&self) -> Vec<Value>;
-    fn panes(&self, session: &str) -> Vec<Value>;
+    fn session_snapshot(&self, deadline: Instant) -> Result<SessionSnapshot, String>;
+    fn query_picker_view(
+        &self,
+        session: &str,
+        view: PickerView,
+        deadline: Instant,
+    ) -> Result<Vec<Value>, String>;
     fn env_var(&self, name: &str) -> Option<String>;
     fn record_current(&self, reason: &str) -> bool;
     fn run_zellij_action(&self, action: PickerAction) -> bool;
@@ -15,11 +23,26 @@ pub trait PickerPort {
         &self,
         candidates: &str,
         preview_command: &str,
+        header: &str,
     ) -> Result<Option<String>, String>;
+    fn show_picker_loading(&self, message: &str);
+    fn show_picker_notice(&self, message: &str);
     fn navigate(&self, target_json: &str) -> u8;
     fn current_pane_is_floating(&self) -> bool;
     fn close_helper(&self, session: &str, pane_id: &str) -> u8;
     fn log(&self, message: &str);
+}
+
+pub struct SessionSnapshot {
+    pub active: Vec<String>,
+    pub current: Option<String>,
+    pub unavailable: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PickerView {
+    Tabs,
+    Panes,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +68,12 @@ struct Candidate {
     cwd: String,
 }
 
+struct CandidateList {
+    rows: Vec<Candidate>,
+    origin: Option<String>,
+    unavailable: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PickerAction {
     NewPane,
@@ -59,28 +88,147 @@ pub enum PickerAction {
 }
 
 pub fn candidates(port: &impl PickerPort, mode: &str) -> Result<String, String> {
-    let mode = PickerMode::from_arg(mode);
-    let mut candidates = Vec::new();
+    Ok(collect_candidates(port, &PickerMode::from_arg(mode))?.to_tsv())
+}
 
-    if mode.includes_commands() {
-        candidates.extend(command_candidates());
+fn collect_candidates(port: &impl PickerPort, mode: &PickerMode) -> Result<CandidateList, String> {
+    let mut list = CandidateList {
+        rows: if mode.includes_commands() {
+            command_candidates()
+        } else {
+            Vec::new()
+        },
+        origin: None,
+        unavailable: 0,
+    };
+    if *mode == PickerMode::Commands {
+        return Ok(list);
     }
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(500);
+    let mut sessions = port
+        .session_snapshot(deadline)
+        .map_err(|error| format!("Could not list sessions. {error}"))?;
+    let from_env = port.env_var("ZELLIJ_SESSION_NAME");
+    if matches!((&sessions.current, &from_env), (Some(current), Some(env)) if current != env) {
+        return Err("Could not identify this Zellij session.".to_string());
+    }
+    list.origin = sessions.current.or(from_env);
+    if let Some(index) = sessions
+        .active
+        .iter()
+        .position(|session| Some(session) == list.origin.as_ref())
+    {
+        sessions.active[..=index].rotate_right(1);
+    }
+
     if mode.includes_sessions() {
-        candidates.extend(session_candidates(port)?);
-    }
-    if mode.includes_tabs() {
-        candidates.extend(tab_candidates(port)?);
-    }
-    if mode.includes_panes() {
-        candidates.extend(pane_candidates(port)?);
+        list.rows
+            .extend(session_candidates(&sessions.active, list.origin.as_deref()));
     }
 
-    Ok(candidates
-        .into_iter()
-        .map(|candidate| candidate.to_tsv())
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n")
+    let own_pane = port.env_var("ZELLIJ_PANE_ID").map(normalize_pane_id);
+    let mut unavailable = vec![false; sessions.active.len()];
+    let mut tabs = Vec::new();
+    let mut panes = Vec::new();
+    // Space requests two views per session. Give large lists room for both within the open budget.
+    let deadline = if *mode == PickerMode::All && sessions.active.len() > 8 {
+        started + Duration::from_millis(600)
+    } else {
+        deadline
+    };
+    for (index, view, result) in collect_views(port, &sessions.active, mode.views(), deadline) {
+        let session = &sessions.active[index];
+        match result {
+            Ok(entries) if view == PickerView::Tabs => {
+                tabs.extend(tab_candidates(session, entries))
+            }
+            Ok(entries) => panes.extend(pane_candidates(
+                session,
+                entries,
+                own_pane
+                    .as_deref()
+                    .filter(|_| Some(session) == list.origin.as_ref()),
+            )),
+            Err(error) => {
+                unavailable[index] = true;
+                port.log(&format!(
+                    "picker query failed session={:?} error={error}",
+                    session
+                ));
+            }
+        }
+    }
+    list.unavailable =
+        sessions.unavailable + unavailable.into_iter().filter(|failed| *failed).count();
+    list.rows.extend(tabs);
+    list.rows.extend(panes);
+    disambiguate_labels(&mut list.rows);
+    Ok(list)
+}
+
+fn collect_views(
+    port: &impl PickerPort,
+    sessions: &[String],
+    views: &[PickerView],
+    deadline: Instant,
+) -> Vec<(usize, PickerView, Result<Vec<Value>, String>)> {
+    let jobs = sessions
+        .iter()
+        .enumerate()
+        .flat_map(|(index, session)| views.iter().map(move |view| (index, session, *view)))
+        .collect::<Vec<_>>();
+    let next_job = AtomicUsize::new(0);
+    let mut results = thread::scope(|scope| {
+        let workers = (0..jobs.len().min(4))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut results = Vec::new();
+                    while let Some(&(index, session, view)) =
+                        jobs.get(next_job.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let now = Instant::now();
+                        let result = if now < deadline {
+                            // Release a worker before one unresponsive query consumes the pool's budget.
+                            port.query_picker_view(
+                                session,
+                                view,
+                                deadline.min(now + Duration::from_millis(200)),
+                            )
+                        } else {
+                            Err("candidate collection timed out".to_string())
+                        };
+                        results.push((index, view, result));
+                    }
+                    results
+                })
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("picker worker panicked"))
+            .collect::<Vec<_>>()
+    });
+    results.sort_by_key(|(index, _, _)| *index);
+    results
+}
+
+fn disambiguate_labels(rows: &mut [Candidate]) {
+    let mut counts = HashMap::new();
+    for row in rows.iter() {
+        *counts.entry(row.display.clone()).or_insert(0) += 1;
+    }
+    for row in rows {
+        if counts[&row.display] > 1 {
+            let id = if row.kind == "tab" {
+                &row.tab_id
+            } else {
+                &row.pane_id
+            };
+            row.display.push_str(&format!(" #{id}"));
+        }
+    }
 }
 
 pub fn target_from_selection(selection: &str) -> Result<String, String> {
@@ -192,20 +340,56 @@ pub fn run(port: &impl PickerPort, mode: &str, preview_program: &str) -> Result<
 }
 
 fn run_inner(port: &impl PickerPort, mode: &str, preview_program: &str) -> Result<u8, String> {
-    let input = candidates(port, mode)?;
+    let picker_mode = PickerMode::from_arg(mode);
+    match picker_mode {
+        PickerMode::Tabs => port.show_picker_loading("Loading tabs…"),
+        PickerMode::Panes => port.show_picker_loading("Loading panes…"),
+        PickerMode::All => port.show_picker_loading("Loading sessions, tabs and panes…"),
+        PickerMode::Commands | PickerMode::Sessions => {}
+    }
+    let list = match collect_candidates(port, &picker_mode) {
+        Ok(list) => list,
+        Err(error) => {
+            port.log(&format!("picker could not load candidates: {error}"));
+            port.show_picker_notice(&error);
+            return Ok(1);
+        }
+    };
+    if list.rows.is_empty() && list.unavailable == 0 {
+        let message = match picker_mode {
+            PickerMode::Tabs => "No tabs available.",
+            PickerMode::Panes => "No terminal panes available.",
+            _ => "No active sessions.",
+        };
+        port.show_picker_notice(message);
+        return Ok(0);
+    }
+    let input = list.to_tsv();
     let preview_command = format!(
-        "{} --render-preview {{2}} {{3}} {{4}} {{5}} {{6}} {{8}}",
+        "{} --render-preview {{2}} {{s3}} {{4}} {{5}} {{6}} {{s8}}",
         shell_quote(preview_program)
     );
-    let Some(selection) = port.select_candidate(&input, &preview_command)? else {
+    let Some(selection) = port.select_candidate(&input, &preview_command, &list.header())? else {
         port.log(&format!("picker cancelled mode={mode}"));
         return Ok(0);
     };
+    if !input.lines().any(|row| row == selection) {
+        port.log("picker selection did not match a displayed candidate");
+        port.show_picker_notice("Could not verify the selection. Reopen the picker to refresh.");
+        return Ok(1);
+    }
 
     let fields = selection.split('\t').collect::<Vec<_>>();
-    let kind = fields.get(1).copied().unwrap_or_default();
+    let kind = fields[1];
     if kind == "command" {
-        return command(port, fields.get(5).copied().unwrap_or_default());
+        return command(port, fields[5]);
+    }
+    if matches!(kind, "tab" | "pane") && Some(fields[2]) != list.origin.as_deref() {
+        port.log("picker rejected cross-session tab or pane movement");
+        port.show_picker_notice(
+            "Could not switch this client to the selected tab or pane.\nUse Session Manager to open the session.",
+        );
+        return Ok(1);
     }
 
     let target_json = target_from_selection(&selection)?;
@@ -216,7 +400,9 @@ fn run_inner(port: &impl PickerPort, mode: &str, preview_program: &str) -> Resul
 
 fn helper_session(port: &impl PickerPort) -> Option<String> {
     if port.env_var("ZELLIJ_NAV_HELPER").as_deref() == Some("1") {
-        return port.current_session();
+        return port
+            .env_var("ZELLIJ_SESSION_NAME")
+            .or_else(|| port.current_session());
     }
     if port.current_pane_is_floating() {
         port.log("picker helper inferred reason=legacy-floating-pane");
@@ -252,12 +438,38 @@ impl PickerMode {
         matches!(self, Self::Sessions | Self::All)
     }
 
-    fn includes_tabs(&self) -> bool {
-        matches!(self, Self::Tabs | Self::All)
+    fn views(&self) -> &[PickerView] {
+        match self {
+            Self::Tabs => &[PickerView::Tabs],
+            Self::Panes => &[PickerView::Panes],
+            Self::All => &[PickerView::Tabs, PickerView::Panes],
+            _ => &[],
+        }
+    }
+}
+
+impl CandidateList {
+    fn to_tsv(&self) -> String {
+        self.rows.iter().map(|row| row.to_tsv() + "\n").collect()
     }
 
-    fn includes_panes(&self) -> bool {
-        matches!(self, Self::Panes | Self::All)
+    fn header(&self) -> String {
+        let mut header = "Enter  Open   Ctrl+/  Preview   Esc  Close".to_string();
+        if self.rows.iter().any(|row| {
+            matches!(row.kind.as_str(), "tab" | "pane")
+                && Some(row.session.as_str()) != self.origin.as_deref()
+        }) {
+            header.push_str("\nTabs and panes in other sessions: preview only");
+        }
+        if self.unavailable > 0 {
+            let unit = if self.unavailable == 1 {
+                "session"
+            } else {
+                "sessions"
+            };
+            header.push_str(&format!("\n{} {unit} unavailable", self.unavailable));
+        }
+        header
     }
 }
 
@@ -354,16 +566,15 @@ fn preview_header(port: &impl PickerPort, session: &str, tab_id: &str, pane_id: 
     )
 }
 
-fn session_candidates(port: &impl PickerPort) -> Result<Vec<Candidate>, String> {
-    let current = port
-        .current_session()
-        .ok_or_else(|| "missing current session".to_string())?;
-    Ok(port
-        .active_sessions()
-        .into_iter()
-        .filter(|session| !session.is_empty())
+fn session_candidates(sessions: &[String], current: Option<&str>) -> Vec<Candidate> {
+    sessions
+        .iter()
         .map(|session| {
-            let suffix = if session == current { " *" } else { "" };
+            let suffix = if Some(session.as_str()) == current {
+                " *"
+            } else {
+                ""
+            };
             Candidate {
                 display: format!("[SESSION] {session}{suffix}"),
                 kind: "session".to_string(),
@@ -372,53 +583,45 @@ fn session_candidates(port: &impl PickerPort) -> Result<Vec<Candidate>, String> 
                 pane_id: "-".to_string(),
                 command_id: "-".to_string(),
                 group: session.clone(),
-                title: session,
+                title: session.clone(),
                 command: "-".to_string(),
                 cwd: "-".to_string(),
             }
         })
-        .collect())
+        .collect()
 }
 
-fn tab_candidates(port: &impl PickerPort) -> Result<Vec<Candidate>, String> {
-    let session = port
-        .current_session()
-        .ok_or_else(|| "missing current session".to_string())?;
-    Ok(port
-        .tabs()
-        .into_iter()
+fn tab_candidates(session: &str, tabs: Vec<Value>) -> Vec<Candidate> {
+    tabs.into_iter()
         .filter_map(|tab| {
-            let name = tab.get("name").and_then(Value::as_str)?;
+            let name = text_field(tab.get("name")?.as_str()?.to_string());
             let tab_id = tab.get("tab_id").and_then(Value::as_u64)?;
             Some(Candidate {
-                display: format!("[TAB] {name}"),
+                display: format!("[TAB] {session} / {name}"),
                 kind: "tab".to_string(),
-                session: session.clone(),
+                session: session.to_string(),
                 tab_id: tab_id.to_string(),
                 pane_id: "-".to_string(),
                 command_id: "-".to_string(),
-                group: name.to_string(),
-                title: name.to_string(),
+                group: name.clone(),
+                title: name,
                 command: "-".to_string(),
                 cwd: "-".to_string(),
             })
         })
-        .collect())
+        .collect()
 }
 
-fn pane_candidates(port: &impl PickerPort) -> Result<Vec<Candidate>, String> {
-    let session = port
-        .current_session()
-        .ok_or_else(|| "missing current session".to_string())?;
-    let current_pane = port.env_var("ZELLIJ_PANE_ID").map(normalize_pane_id);
-
-    Ok(port
-        .panes(&session)
+fn pane_candidates(session: &str, panes: Vec<Value>, current_pane: Option<&str>) -> Vec<Candidate> {
+    panes
         .into_iter()
         .filter(selectable_terminal)
+        .filter(|pane| {
+            !super::helper::is_navigation_helper(pane, &["pane_command", "terminal_command"])
+        })
         .filter_map(|pane| {
             let id = pane.get("id")?.as_u64()?.to_string();
-            if Some(normalize_pane_id(id.clone())) == current_pane {
+            if Some(id.as_str()) == current_pane {
                 return None;
             }
             let tab_id = pane.get("tab_id")?.as_u64()?.to_string();
@@ -436,9 +639,9 @@ fn pane_candidates(port: &impl PickerPort) -> Result<Vec<Candidate>, String> {
             let cwd = text_field(first_text(&pane, &["pane_cwd"]));
 
             Some(Candidate {
-                display: format!("[PANE] {tab} / {title}"),
+                display: format!("[PANE] {session} / {tab} / {title}"),
                 kind: "pane".to_string(),
-                session: session.clone(),
+                session: session.to_string(),
                 tab_id,
                 pane_id: id,
                 command_id: "-".to_string(),
@@ -448,7 +651,7 @@ fn pane_candidates(port: &impl PickerPort) -> Result<Vec<Candidate>, String> {
                 cwd,
             })
         })
-        .collect())
+        .collect()
 }
 
 fn selectable_terminal(pane: &Value) -> bool {
@@ -468,7 +671,15 @@ fn text_field(value: String) -> String {
     if value.is_empty() {
         return "-".to_string();
     }
-    value
+    let mut safe = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() {
+            safe.extend(ch.escape_default());
+        } else {
+            safe.push(ch);
+        }
+    }
+    safe
 }
 
 fn value_field(value: &str) -> String {
@@ -526,22 +737,26 @@ mod tests {
             Some("current".to_string())
         }
 
-        fn active_sessions(&self) -> Vec<String> {
-            vec!["current".to_string(), "target".to_string()]
+        fn session_snapshot(&self, _deadline: Instant) -> Result<SessionSnapshot, String> {
+            Ok(SessionSnapshot {
+                active: vec!["target".to_string(), "current".to_string()],
+                current: Some("current".to_string()),
+                unavailable: 0,
+            })
         }
 
-        fn tabs(&self) -> Vec<Value> {
-            serde_json::json!([
+        fn query_picker_view(
+            &self,
+            _session: &str,
+            view: PickerView,
+            _deadline: Instant,
+        ) -> Result<Vec<Value>, String> {
+            let entries = match view {
+                PickerView::Tabs => serde_json::json!([
                 {"name": "work", "tab_id": 0},
                 {"name": "ops", "tab_id": 1}
-            ])
-            .as_array()
-            .unwrap()
-            .clone()
-        }
-
-        fn panes(&self, _session: &str) -> Vec<Value> {
-            serde_json::json!([
+                ]),
+                PickerView::Panes => serde_json::json!([
                 {
                     "id": 1,
                     "tab_id": 0,
@@ -561,11 +776,32 @@ mod tests {
                     "is_selectable": true,
                     "is_plugin": true,
                     "exited": false
+                },
+                {
+                    "id": 3,
+                    "tab_id": 0,
+                    "tab_name": "work",
+                        "title": "helper",
+                        "pane_command": "sh -lc exec zellij-pane-picker",
+                        "is_floating": true,
+                        "is_selectable": true,
+                        "is_plugin": false,
+                        "exited": false
+                    },
+                    {
+                        "id": 4,
+                        "tab_id": 0,
+                        "tab_name": "work",
+                        "title": "zellij-context notes",
+                        "pane_command": "bash",
+                    "is_floating": true,
+                    "is_selectable": true,
+                    "is_plugin": false,
+                    "exited": false
                 }
-            ])
-            .as_array()
-            .unwrap()
-            .clone()
+                ]),
+            };
+            Ok(entries.as_array().unwrap().clone())
         }
 
         fn env_var(&self, name: &str) -> Option<String> {
@@ -592,11 +828,16 @@ mod tests {
             &self,
             _candidates: &str,
             _preview_command: &str,
+            _header: &str,
         ) -> Result<Option<String>, String> {
             Ok(Some(
                 "[SESSION] target\tsession\ttarget\t-\t-\t-\ttarget\ttarget\t-\t-".to_string(),
             ))
         }
+
+        fn show_picker_loading(&self, _message: &str) {}
+
+        fn show_picker_notice(&self, _message: &str) {}
 
         fn navigate(&self, _target_json: &str) -> u8 {
             0
@@ -626,8 +867,21 @@ mod tests {
     fn pane_candidates_skip_current_and_plugins() {
         let output = candidates(&FakePort, "--panes").unwrap();
 
-        assert!(!output.contains("editor"));
+        assert!(!output.contains("[PANE] current / work / editor"));
+        assert!(output.contains("[PANE] target / work / editor\tpane\ttarget\t0\t1"));
         assert!(!output.contains("plugin"));
+        assert!(!output.contains("/ helper"));
+        assert!(output.contains("/ zellij-context notes"));
+    }
+
+    #[test]
+    fn tab_candidates_show_sessions_even_when_tab_ids_and_names_repeat() {
+        let output = candidates(&FakePort, "--tabs").unwrap();
+        let local = output
+            .find("[TAB] current / work\ttab\tcurrent\t0")
+            .unwrap();
+        let remote = output.find("[TAB] target / work\ttab\ttarget\t0").unwrap();
+        assert!(local < remote);
     }
 
     #[test]

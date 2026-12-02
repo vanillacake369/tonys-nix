@@ -127,24 +127,21 @@ fn is_verified_helper(panes: &[Value], pane_number: &str) -> bool {
             .and_then(Value::as_u64)
             .map(|id| id.to_string())
             == Some(pane_number.to_string())
-            && pane.get("is_floating").and_then(Value::as_bool) == Some(true)
-            && pane.get("is_plugin").and_then(Value::as_bool) == Some(false)
-            && {
-                let text = helper_text(pane);
-                text.contains("zellij-pane-picker")
-                    || text.contains("zellij-context-toggle")
-                    || text.contains("zellij-picker")
-                    || text.contains("zellij-context")
-            }
+            && is_navigation_helper(pane, &["pane_command", "terminal_command", "title"])
     })
 }
 
-fn helper_text(pane: &Value) -> String {
-    ["pane_command", "terminal_command", "title"]
-        .iter()
-        .filter_map(|key| pane.get(*key).and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join(" ")
+pub(super) fn is_navigation_helper(pane: &Value, fields: &[&str]) -> bool {
+    pane.get("is_floating").and_then(Value::as_bool) == Some(true)
+        && pane.get("is_plugin").and_then(Value::as_bool) == Some(false)
+        && fields
+            .iter()
+            .filter_map(|key| pane.get(*key).and_then(Value::as_str))
+            .any(|text| {
+                text.contains("zellij-pane-picker")
+                    || text.contains("zellij-picker")
+                    || text.contains("zellij-context")
+            })
 }
 
 fn terminal_pane_number(pane_id: &str) -> Option<String> {

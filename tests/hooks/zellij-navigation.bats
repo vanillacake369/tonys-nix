@@ -39,10 +39,16 @@ if [ "${1:-}" = "list-sessions" ]; then
   cat <<'SESSIONS'
 current [Created 1s ago] (current)
 target [Created 1s ago]
-old EXITED
+old [Created 1s ago] (EXITED - attach to resurrect)
 SESSIONS
   [ -f "${ZELLIJ_STUB_CREATED_SESSIONS:?}" ] && cat "$ZELLIJ_STUB_CREATED_SESSIONS"
   exit 0
+fi
+
+if [ "$session" = "${ZELLIJ_STUB_PICKER_FAILED_SESSION:-}" ] &&
+   [ "${1:-}" = action ] &&
+   [[ "${2:-}" == list-tabs || "${2:-}" == list-panes ]]; then
+  exit 1
 fi
 
 if [ "${1:-}" = "attach" ] && [ "${2:-}" = "--create-background" ]; then
@@ -651,6 +657,52 @@ EOF
   [ "$status" -eq 0 ]
   grep -Fxq -- '--preview-window=right,50%,border-left,noinfo,hidden,wrap,<50(down,50%,border-top,noinfo,hidden,wrap)' "$ZELLIJ_NAV_STATE_DIR/fzf-args"
   grep -Fxq -- '--bind=ctrl-/:toggle-preview' "$ZELLIJ_NAV_STATE_DIR/fzf-args"
+}
+
+@test "global picker lists tabs and panes with session-scoped IDs" {
+  run "$ZELLIJ_NAV_TEST_BIN" picker-candidates --all
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'[TAB] current / Main\ttab\tcurrent\t0'* ]]
+  [[ "$output" == *$'[TAB] target / Main\ttab\ttarget\t0'* ]]
+  [[ "$output" == *$'[PANE] current / Main / current-shell\tpane\tcurrent\t0\t1'* ]]
+  [[ "$output" == *$'[PANE] target / Main / target-shell\tpane\ttarget\t0\t1'* ]]
+  [[ "$output" != *$'\tsession\told\t'* ]]
+
+  [ "$(grep -c 'zellij list-sessions ' "$ZELLIJ_STUB_LOG")" -eq 1 ]
+  [ "$(grep -c 'action list-tabs ' "$ZELLIJ_STUB_LOG")" -eq 2 ]
+  [ "$(grep -c 'action list-panes ' "$ZELLIJ_STUB_LOG")" -eq 2 ]
+}
+
+@test "selecting a cross-session pane reports the limit without switching or recording history" {
+  cat >"$WORK/bin/fzf" <<'EOF'
+#!/usr/bin/env bash
+awk -F '\t' '$2 == "pane" && $3 == "target" && !found++ { print } END { exit !found }'
+EOF
+  chmod +x "$WORK/bin/fzf"
+
+  run "$ZELLIJ_NAV_TEST_BIN" picker-run --panes "$PICKER"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Could not switch this client"* ]]
+  [ ! -e "$ZELLIJ_NAV_STATE_DIR/previous-target.json" ]
+  run grep -E 'action (switch-session|go-to-tab|focus-pane)|zellij attach' "$ZELLIJ_STUB_LOG"
+  [ "$status" -eq 1 ]
+}
+
+@test "picker keeps available rows and reports failed session queries" {
+  cat >"$WORK/bin/fzf" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$ZELLIJ_NAV_STATE_DIR/fzf-args"
+cat >"$ZELLIJ_NAV_STATE_DIR/fzf-rows"
+exit 130
+EOF
+  chmod +x "$WORK/bin/fzf"
+
+  run env ZELLIJ_STUB_PICKER_FAILED_SESSION=target "$ZELLIJ_NAV_TEST_BIN" picker-run --tabs "$PICKER"
+  [ "$status" -eq 0 ]
+  grep -Fxq '1 session unavailable' "$ZELLIJ_NAV_STATE_DIR/fzf-args"
+  grep -Fq $'[TAB] current / Main\ttab\tcurrent\t0' "$ZELLIJ_NAV_STATE_DIR/fzf-rows"
+  run grep -F $'\ttab\ttarget\t' "$ZELLIJ_NAV_STATE_DIR/fzf-rows"
+  [ "$status" -eq 1 ]
 }
 
 @test "picker render preview uses rust core when configured" {

@@ -3,7 +3,7 @@ use crate::feature::context_toggle::ContextTogglePort;
 use crate::feature::diagnose::DiagnosePort;
 use crate::feature::helper::HelperPort;
 use crate::feature::navigate::{ApplyResult as NavigateApplyResult, NavigatePort};
-use crate::feature::picker::{PickerAction, PickerPort};
+use crate::feature::picker::{PickerAction, PickerPort, PickerView, SessionSnapshot};
 use crate::feature::plugin_switch::PluginSwitchPort;
 use crate::feature::record_current::RecordPort;
 use crate::feature::repo::RepoPort;
@@ -17,12 +17,13 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod lock;
+mod picker_query;
 mod process;
 
 pub struct Runtime {
@@ -116,17 +117,22 @@ impl Runtime {
         let output = run_output(Command::new("zellij").args(["list-sessions", "--no-formatting"]));
         output
             .lines()
-            .find(|line| line.contains("(current)"))
-            .and_then(|line| line.split_whitespace().next())
-            .map(str::to_string)
+            .filter_map(picker_query::parse_session_line)
+            .find(|(_, status)| *status == picker_query::SessionStatus::Current)
+            .map(|(name, _)| name.to_owned())
             .or_else(|| std::env::var("ZELLIJ_SESSION_NAME").ok())
     }
 
     fn session_exists(&self, session: &str) -> bool {
-        let output = run_output(Command::new("zellij").args(["list-sessions", "--no-formatting"]));
+        let output = run_output(
+            Command::new("zellij")
+                .args(["list-sessions", "--no-formatting"])
+                .env_remove("ZELLIJ_SESSION_NAME"),
+        );
         output
             .lines()
-            .any(|line| !line.contains("EXITED") && line.split_whitespace().next() == Some(session))
+            .filter_map(picker_query::parse_session_line)
+            .any(|(name, status)| name == session && status != picker_query::SessionStatus::Exited)
     }
 
     fn ensure_project_session(
@@ -237,11 +243,14 @@ impl Runtime {
     }
 
     fn panes(&self, session: &str) -> Vec<Value> {
-        let output = run_output(
-            Command::new("zellij")
-                .args(["--session", session, "action", "list-panes"])
-                .args(["--json", "--all", "--tab", "--state", "--command"]),
-        );
+        let output = run_output(picker_query::session_action(session).args([
+            "list-panes",
+            "--json",
+            "--all",
+            "--tab",
+            "--state",
+            "--command",
+        ]));
         serde_json::from_str::<Vec<Value>>(&output).unwrap_or_default()
     }
 
@@ -351,11 +360,12 @@ impl Runtime {
     }
 
     fn tabs(&self, session: &str) -> Vec<Value> {
-        let output = run_output(
-            Command::new("zellij")
-                .args(["--session", session, "action", "list-tabs"])
-                .args(["--json", "--state", "--panes"]),
-        );
+        let output = run_output(picker_query::session_action(session).args([
+            "list-tabs",
+            "--json",
+            "--state",
+            "--panes",
+        ]));
         serde_json::from_str::<Vec<Value>>(&output).unwrap_or_default()
     }
 
@@ -441,27 +451,14 @@ impl Runtime {
         let current_session = self.current_session();
         let tab = tab_id.to_string();
 
-        let ok = if current_session.as_deref() == Some(&target.session) {
-            run_status(Command::new("zellij").args([
-                "--session",
-                &target.session,
-                "action",
-                "go-to-tab-by-id",
-                &tab,
-            ]))
-        } else {
-            run_status(Command::new("zellij").args([
-                "--session",
-                &target.session,
-                "action",
-                "go-to-tab-by-id",
-                &tab,
-            ])) && run_status(Command::new("zellij").args([
+        let ok = run_status(
+            picker_query::session_action(&target.session).args(["go-to-tab-by-id", &tab]),
+        ) && (current_session.as_deref() == Some(&target.session)
+            || run_status(Command::new("zellij").args([
                 "action",
                 "switch-session",
                 &target.session,
-            ]))
-        };
+            ])));
 
         if ok {
             return self.confirm_or_accept(target);
@@ -481,19 +478,11 @@ impl Runtime {
                 return ApplyResult::Failed;
             };
             let tab = tab_id.to_string();
-            run_status(Command::new("zellij").args([
-                "--session",
-                &target.session,
-                "action",
-                "go-to-tab-by-id",
-                &tab,
-            ])) && run_status(Command::new("zellij").args([
-                "--session",
-                &target.session,
-                "action",
-                "focus-pane-id",
-                &pane,
-            ]))
+            run_status(
+                picker_query::session_action(&target.session).args(["go-to-tab-by-id", &tab]),
+            ) && run_status(
+                picker_query::session_action(&target.session).args(["focus-pane-id", &pane]),
+            )
         } else {
             run_status(Command::new("zellij").args([
                 "action",
@@ -1097,23 +1086,47 @@ impl PickerPort for Runtime {
         self.current_session()
     }
 
-    fn active_sessions(&self) -> Vec<String> {
-        let output = run_output(Command::new("zellij").args(["list-sessions", "--no-formatting"]));
-        output
-            .lines()
-            .filter(|line| !line.contains("EXITED"))
-            .filter_map(|line| line.split_whitespace().next())
-            .map(str::to_string)
-            .collect()
+    fn session_snapshot(&self, deadline: Instant) -> Result<SessionSnapshot, String> {
+        picker_query::session_snapshot(deadline)
     }
 
-    fn tabs(&self) -> Vec<Value> {
-        let output = run_output(Command::new("zellij").args(["action", "list-tabs", "--json"]));
-        serde_json::from_str::<Vec<Value>>(&output).unwrap_or_default()
+    fn query_picker_view(
+        &self,
+        session: &str,
+        view: PickerView,
+        deadline: Instant,
+    ) -> Result<Vec<Value>, String> {
+        picker_query::query_view(session, view, deadline)
     }
 
-    fn panes(&self, session: &str) -> Vec<Value> {
-        self.panes(session)
+    fn show_picker_loading(&self, message: &str) {
+        if io::stderr().is_terminal() {
+            eprintln!("{message}");
+        }
+    }
+
+    fn show_picker_notice(&self, message: &str) {
+        if io::stderr().is_terminal() {
+            let header = format!("{message}\n\nEnter / Esc  Close");
+            let dismissed = Command::new("fzf")
+                .env_remove("FZF_DEFAULT_OPTS")
+                .env_remove("FZF_DEFAULT_OPTS_FILE")
+                .args([
+                    "--no-input",
+                    "--info=hidden",
+                    "--bind=enter:abort,esc:abort",
+                    "--header",
+                    &header,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.code() == Some(130));
+            if dismissed {
+                return;
+            }
+        }
+        eprintln!("{message}");
     }
 
     fn env_var(&self, name: &str) -> Option<String> {
@@ -1171,16 +1184,8 @@ impl PickerPort for Runtime {
     }
 
     fn dump_screen(&self, session: &str, pane_id: &str) -> Option<String> {
-        let output = Command::new("zellij")
-            .args([
-                "--session",
-                session,
-                "action",
-                "dump-screen",
-                "--pane-id",
-                pane_id,
-                "--ansi",
-            ])
+        let output = picker_query::session_action(session)
+            .args(["dump-screen", "--pane-id", pane_id, "--ansi"])
             .output()
             .ok()?;
         output
@@ -1193,6 +1198,7 @@ impl PickerPort for Runtime {
         &self,
         candidates: &str,
         preview_command: &str,
+        header: &str,
     ) -> Result<Option<String>, String> {
         let mut child = Command::new("fzf")
             .args(["--prompt=zellij> "])
@@ -1204,23 +1210,30 @@ impl PickerPort for Runtime {
                 "<50(down,50%,border-top,noinfo,hidden,wrap)"
             ))
             .args(["--bind=ctrl-/:toggle-preview"])
-            .args(["--header=Enter  Open   Ctrl+/  Preview   Esc  Close"])
+            .args(["--header", header])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|err| err.to_string())?;
 
-        if let Some(stdin) = child.stdin.as_mut() {
-            stdin
-                .write_all(candidates.as_bytes())
-                .map_err(|err| err.to_string())?;
-        }
-
+        let write_result = child
+            .stdin
+            .as_mut()
+            .map(|stdin| stdin.write_all(candidates.as_bytes()));
         let output = child.wait_with_output().map_err(|err| err.to_string())?;
-        if !output.status.success() {
+        if matches!(output.status.code(), Some(1 | 130)) {
             return Ok(None);
         }
-        let selection = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !output.status.success() {
+            return Err(format!("Zellij picker exited with {}", output.status));
+        }
+        if let Some(Err(error)) = write_result {
+            if error.kind() != io::ErrorKind::BrokenPipe {
+                return Err(error.to_string());
+            }
+        }
+        let selection = String::from_utf8(output.stdout).map_err(|err| err.to_string())?;
+        let selection = selection.trim_end_matches(['\r', '\n']).to_owned();
         Ok((!selection.is_empty()).then_some(selection))
     }
 
@@ -1255,14 +1268,7 @@ impl HelperPort for Runtime {
     }
 
     fn close_pane(&self, session: &str, pane_id: &str) -> bool {
-        run_status(Command::new("zellij").args([
-            "--session",
-            session,
-            "action",
-            "close-pane",
-            "--pane-id",
-            pane_id,
-        ]))
+        run_status(picker_query::session_action(session).args(["close-pane", "--pane-id", pane_id]))
     }
 
     fn sleep_millis(&self, millis: u64) {
