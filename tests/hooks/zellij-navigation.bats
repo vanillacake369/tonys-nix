@@ -644,7 +644,7 @@ EOF
   [ "$status" -ne 0 ]
 }
 
-@test "picker opens its list with preview hidden and a key to reveal it" {
+@test "picker opens with preview visible and a key to toggle it" {
   cat >"$WORK/bin/fzf" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$@" >"$ZELLIJ_NAV_STATE_DIR/fzf-args"
@@ -655,7 +655,7 @@ EOF
 
   run bash "$PICKER" --sessions
   [ "$status" -eq 0 ]
-  grep -Fxq -- '--preview-window=right,50%,border-left,noinfo,hidden,wrap,<50(down,50%,border-top,noinfo,hidden,wrap)' "$ZELLIJ_NAV_STATE_DIR/fzf-args"
+  grep -Fxq -- '--preview-window=right,50%,border-left,noinfo,wrap,<50(down,50%,border-top,noinfo,wrap)' "$ZELLIJ_NAV_STATE_DIR/fzf-args"
   grep -Fxq -- '--bind=ctrl-/:toggle-preview' "$ZELLIJ_NAV_STATE_DIR/fzf-args"
 }
 

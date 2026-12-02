@@ -1206,8 +1206,8 @@ impl PickerPort for Runtime {
             .args(["--with-nth=1"])
             .arg(format!("--preview={preview_command}"))
             .arg(concat!(
-                "--preview-window=right,50%,border-left,noinfo,hidden,wrap,",
-                "<50(down,50%,border-top,noinfo,hidden,wrap)"
+                "--preview-window=right,50%,border-left,noinfo,wrap,",
+                "<50(down,50%,border-top,noinfo,wrap)"
             ))
             .args(["--bind=ctrl-/:toggle-preview"])
             .args(["--header", header])
