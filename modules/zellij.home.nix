@@ -17,6 +17,7 @@
     inherit isDarwin;
     fishPath = "${pkgs.fish}/bin/fish";
     pluginDir = zellijPluginDir;
+    pickerPath = lib.makeBinPath [pkgs.zellij pkgs.fzf];
   };
 in {
   home.packages = [

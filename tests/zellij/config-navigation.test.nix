@@ -13,6 +13,7 @@
     isDarwin = true;
     fishPath = "/nix/store/test-fish/bin/fish";
     pluginDir = "/Users/test/.config/zellij/plugins";
+    pickerPath = "/nix/store/test-zellij/bin:/nix/store/test-fzf/bin";
   };
   zellijModule = builtins.readFile ../../modules/zellij.home.nix;
   zellijOverlay = builtins.readFile ../../pkgs/zellij.overlay.nix;
@@ -107,6 +108,12 @@ in {
       (lib.splitString " " directSectionBody)
       >= 4
       && lib.hasInfix ''ZELLIJ_NAV_PROTECTED_STRATEGY=plugin-sidecar ZELLIJ_NAV_FOCUS_UNDERLYING=1 exec ~/.config/zellij/scripts/zellij-context-toggle'' directSectionBody
+    ))
+    (assert' "zellij-config: managed picker opens in a non-login shell with packaged tools" (
+      builtins.all (mode:
+        lib.hasInfix ''Run "/bin/sh" "-c" "PATH=/nix/store/test-zellij/bin:/nix/store/test-fzf/bin:$PATH ZELLIJ_NAV_HELPER=1 ZELLIJ_NAV_PROTECTED_STRATEGY=plugin exec ~/.config/zellij/scripts/zellij-pane-picker --${mode}"'' managedConfig)
+      ["sessions" "tabs" "panes" "all"]
+      && lib.hasInfix ''Run "sh" "-lc" "ZELLIJ_NAV_HELPER=1 ZELLIJ_NAV_PROTECTED_STRATEGY=plugin exec ~/.config/zellij/scripts/zellij-pane-picker --session-manager"'' managedConfig
     ))
     (assert' "zellij-config: forgot plugin entries are generated from plugin metadata" (
       navPluginMetadata.forgot

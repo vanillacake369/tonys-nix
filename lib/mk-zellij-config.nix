@@ -5,9 +5,16 @@
   isDarwin,
   fishPath ? "fish",
   pluginDir ? "~/.config/zellij/plugins",
+  pickerPath ? null,
 }: let
   base = builtins.readFile ../dotfiles/zellij/config.kdl.base;
   metadataRoot = ../dotfiles/zellij;
+
+  pickerModes =
+    if pickerPath == null
+    then []
+    else ["sessions" "tabs" "panes" "all"];
+  pickerCommand = mode: ''ZELLIJ_NAV_HELPER=1 ZELLIJ_NAV_PROTECTED_STRATEGY=plugin exec ~/.config/zellij/scripts/zellij-pane-picker --${mode}'';
 
   collectPluginMetadata = path: let
     entries = builtins.readDir path;
@@ -62,22 +69,24 @@
     else "";
 in
   builtins.replaceStrings
-  [
-    ''copy_command "pbcopy"''
-    "support_kitty_keyboard_protocol true"
-    ''      unbind "Ctrl /"
-              unbind "Ctrl space"
-              unbind "Ctrl s"''
-    ''default_shell "fish"''
-    "                # @ZELLIJ_FORGOT_PLUGIN_ENTRIES@"
-    "file:~/.config/zellij/plugins"
-  ]
-  [
-    copyCommand
-    kittyLine
-    ctrlUnbinds
-    ''default_shell "${fishPath}"''
-    forgotPluginEntries
-    "file:${pluginDir}"
-  ]
+  ([
+      ''copy_command "pbcopy"''
+      "support_kitty_keyboard_protocol true"
+      ''        unbind "Ctrl /"
+                unbind "Ctrl space"
+                unbind "Ctrl s"''
+      ''default_shell "fish"''
+      "                # @ZELLIJ_FORGOT_PLUGIN_ENTRIES@"
+      "file:~/.config/zellij/plugins"
+    ]
+    ++ map (mode: ''Run "sh" "-lc" "${pickerCommand mode}"'') pickerModes)
+  ([
+      copyCommand
+      kittyLine
+      ctrlUnbinds
+      ''default_shell "${fishPath}"''
+      forgotPluginEntries
+      "file:${pluginDir}"
+    ]
+    ++ map (mode: ''Run "/bin/sh" "-c" "PATH=${pickerPath}:$PATH ${pickerCommand mode}"'') pickerModes)
   base
