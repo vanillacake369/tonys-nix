@@ -13,7 +13,7 @@ pub(super) fn session_snapshot(deadline: Instant) -> Result<SessionSnapshot, Str
         .args(["list-sessions", "--no-formatting"])
         // The current marker suppresses the exited marker when both would match.
         .env_remove("ZELLIJ_SESSION_NAME");
-    let output = capture(command, deadline).map_err(|error| error.to_string())?;
+    let output = capture(command, deadline, true).map_err(|error| error.to_string())?;
     if output.status.success() {
         let list = std::str::from_utf8(&output.stdout).map_err(|error| error.to_string())?;
         return parse_session_list(list);
@@ -102,7 +102,7 @@ pub(super) fn query_view(
         PickerView::Tabs => command.args(["list-tabs", "--json"]),
         PickerView::Panes => command.args(["list-panes", "--all", "--json"]),
     };
-    let output = capture(command, deadline).map_err(|error| error.to_string())?;
+    let output = capture(command, deadline, true).map_err(|error| error.to_string())?;
     if !output.status.success() {
         return Err("Zellij metadata query failed".to_owned());
     }
@@ -120,7 +120,18 @@ pub(super) fn session_action(session: &str) -> Command {
     command
 }
 
-fn capture(mut command: Command, deadline: Instant) -> io::Result<Output> {
+pub(super) fn dump_pane_screen(session: &str, pane_id: &str) -> Option<String> {
+    let mut command = session_action(session);
+    command.args(["dump-screen", "--pane-id", pane_id, "--ansi"]);
+    let deadline = Instant::now() + Duration::from_millis(300);
+    // Keep the CLI in fzf's preview process group so changing selection can cancel it.
+    let output = capture(command, deadline, false).ok()?;
+    // Older CLI discovery can report a missing session on stderr and still exit successfully.
+    (output.status.success() && output.stderr.is_empty())
+        .then(|| String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn capture(mut command: Command, deadline: Instant, own_process_group: bool) -> io::Result<Output> {
     let (mut stdout, child_stdout) = UnixStream::pair()?;
     let (mut stderr, child_stderr) = UnixStream::pair()?;
     stdout.set_nonblocking(true)?;
@@ -128,8 +139,10 @@ fn capture(mut command: Command, deadline: Instant) -> io::Result<Output> {
     if Instant::now() >= deadline {
         return Err(io::ErrorKind::TimedOut.into());
     }
+    if own_process_group {
+        command.process_group(0);
+    }
     let mut child = command
-        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::from(OwnedFd::from(child_stdout)))
         .stderr(Stdio::from(OwnedFd::from(child_stderr)))
@@ -160,13 +173,15 @@ fn capture(mut command: Command, deadline: Instant) -> io::Result<Output> {
         }
     })();
     if result.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
-        // The query owns this process group, including command wrappers and their workers.
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        if own_process_group {
+            // Metadata queries own their groups, including command wrappers and their workers.
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", child.id())])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -235,7 +250,7 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "sleep 10 & wait"]);
         let start = Instant::now();
-        let error = capture(command, start + Duration::from_millis(30)).unwrap_err();
+        let error = capture(command, start + Duration::from_millis(30), true).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2));
     }

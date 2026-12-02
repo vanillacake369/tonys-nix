@@ -1184,14 +1184,7 @@ impl PickerPort for Runtime {
     }
 
     fn dump_screen(&self, session: &str, pane_id: &str) -> Option<String> {
-        let output = picker_query::session_action(session)
-            .args(["dump-screen", "--pane-id", pane_id, "--ansi"])
-            .output()
-            .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).to_string())
+        picker_query::dump_pane_screen(session, pane_id)
     }
 
     fn select_candidate(

@@ -407,6 +407,14 @@ CLIENTS
 fi
 
 if [ "${1:-}" = "action" ] && [ "${2:-}" = "dump-screen" ]; then
+  if [ -n "${ZELLIJ_STUB_PREVIEW_DELAY:-}" ]; then
+    exec sleep "$ZELLIJ_STUB_PREVIEW_DELAY"
+  fi
+  if [ "${ZELLIJ_STUB_PREVIEW_STALE:-}" = "$session" ]; then
+    printf 'unrelated session\n'
+    printf 'Session %s not found.\n' "$session" >&2
+    exit 0
+  fi
   printf 'preview for %s\n' "$session"
   exit 0
 fi
@@ -1312,6 +1320,19 @@ EOF
   [ "$status" -ne 0 ]
   run grep -q "closing helper pane" "$ZELLIJ_NAV_STATE_DIR/zellij-navigation.log"
   [ "$status" -ne 0 ]
+}
+
+@test "picker preview reports a pane that exceeds the capture deadline" {
+  run env ZELLIJ_STUB_PREVIEW_DELAY=1 bash "$PICKER" --render-preview pane target 0 1 - target
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Unable to capture pane 1 from session target"* ]]
+}
+
+@test "picker preview rejects a stale session even if Zellij exits successfully" {
+  run env ZELLIJ_STUB_PREVIEW_STALE=target bash "$PICKER" --render-preview pane target 0 1 - target
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Unable to capture pane 1 from session target"* ]]
+  [[ "$output" != *"unrelated session"* ]]
 }
 
 @test "dead-owner navigation lease lock is recovered before navigation" {
