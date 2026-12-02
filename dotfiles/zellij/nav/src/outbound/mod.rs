@@ -1199,9 +1199,12 @@ impl PickerPort for Runtime {
             .arg(format!("--delimiter={}", '\t'))
             .args(["--with-nth=1"])
             .arg(format!("--preview={preview_command}"))
-            .args(["--preview-window=right,65%,border-left,noinfo"])
+            .arg(concat!(
+                "--preview-window=right,50%,border-left,noinfo,hidden,wrap,",
+                "<50(down,50%,border-top,noinfo,hidden,wrap)"
+            ))
             .args(["--bind=ctrl-/:toggle-preview"])
-            .args(["--header=Enter: open  Ctrl-/: preview  Esc: cancel"])
+            .args(["--header=Enter  Open   Ctrl+/  Preview   Esc  Close"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

@@ -638,6 +638,21 @@ EOF
   [ "$status" -ne 0 ]
 }
 
+@test "picker opens its list with preview hidden and a key to reveal it" {
+  cat >"$WORK/bin/fzf" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$ZELLIJ_NAV_STATE_DIR/fzf-args"
+cat >/dev/null
+exit 130
+EOF
+  chmod +x "$WORK/bin/fzf"
+
+  run bash "$PICKER" --sessions
+  [ "$status" -eq 0 ]
+  grep -Fxq -- '--preview-window=right,50%,border-left,noinfo,hidden,wrap,<50(down,50%,border-top,noinfo,hidden,wrap)' "$ZELLIJ_NAV_STATE_DIR/fzf-args"
+  grep -Fxq -- '--bind=ctrl-/:toggle-preview' "$ZELLIJ_NAV_STATE_DIR/fzf-args"
+}
+
 @test "picker render preview uses rust core when configured" {
   cat >"$WORK/bin/zellij-nav" <<'EOF'
 #!/usr/bin/env bash
@@ -1232,17 +1247,15 @@ EOF
 }
 
 @test "picker preview subprocess never closes the helper pane" {
-  env \
+  run env \
     ZELLIJ_PANE_ID=42 \
     ZELLIJ_NAV_HELPER=1 \
     ZELLIJ_STUB_HELPER_SELF=1 \
-    ZELLIJ_PICKER_PREVIEW_LIVE_DELAY=30 \
-    bash "$PICKER" --render-preview session target - - - target >/dev/null &
-  preview_pid=$!
-  sleep 0.1
-  kill "$preview_pid" 2>/dev/null || true
-  wait "$preview_pid" 2>/dev/null || true
+    bash "$PICKER" --render-preview pane target 0 1 - target
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"preview for target"* ]]
 
+  grep -Fxq 'zellij --session target action dump-screen --pane-id 1 --ansi' "$ZELLIJ_STUB_LOG"
   run grep -q "close-pane" "$ZELLIJ_STUB_LOG"
   [ "$status" -ne 0 ]
   run grep -q "closing helper pane" "$ZELLIJ_NAV_STATE_DIR/zellij-navigation.log"

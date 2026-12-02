@@ -160,7 +160,23 @@ pub fn preview(
 ) -> String {
     match kind {
         "command" => command_preview(command_id, label),
-        "pane" | "tab" | "session" => target_preview(port, kind, session, tab_id, pane_id),
+        "pane" | "tab" | "session" if session.is_empty() || session == "-" => {
+            preview_error("No session is associated with this candidate.")
+        }
+        "session" => format!("Session\n{}\n", session.escape_debug()),
+        "tab" => {
+            let title = if label.is_empty() || label == "-" {
+                tab_id
+            } else {
+                label
+            };
+            format!(
+                "Tab\n{} / {}\n",
+                session.escape_debug(),
+                title.escape_debug()
+            )
+        }
+        "pane" => pane_preview(port, session, tab_id, pane_id),
         "" => preview_error("Unsupported candidate type: unknown"),
         other => preview_error(&format!("Unsupported candidate type: {other}")),
     }
@@ -292,21 +308,11 @@ fn command_candidates() -> Vec<Candidate> {
     .collect()
 }
 
-fn target_preview(
-    port: &impl PickerPort,
-    kind: &str,
-    session: &str,
-    tab_id: &str,
-    pane_id: &str,
-) -> String {
-    if session.is_empty() || session == "-" {
-        return preview_error("No session is associated with this candidate.");
-    }
-
-    let Some(pane_id) = resolve_preview_pane(port, kind, session, tab_id, pane_id) else {
+fn pane_preview(port: &impl PickerPort, session: &str, tab_id: &str, pane_id: &str) -> String {
+    if pane_id.is_empty() || pane_id == "-" {
         return preview_error("No selectable terminal pane was found.");
-    };
-    let Some(frame) = port.dump_screen(session, &pane_id) else {
+    }
+    let Some(frame) = port.dump_screen(session, pane_id) else {
         return preview_error(&format!(
             "Unable to capture pane {pane_id} from session {session}."
         ));
@@ -314,7 +320,7 @@ fn target_preview(
 
     format!(
         "\u{1b}[H\u{1b}[2J{}{}",
-        preview_header(port, kind, session, tab_id, &pane_id),
+        preview_header(port, session, tab_id, pane_id),
         frame
     )
 }
@@ -336,66 +342,16 @@ fn preview_error(message: &str) -> String {
     format!("\u{1b}[H\u{1b}[2J\u{1b}[1mPreview unavailable\u{1b}[0m\n\n{message}\n")
 }
 
-fn preview_header(
-    port: &impl PickerPort,
-    kind: &str,
-    session: &str,
-    tab_id: &str,
-    pane_id: &str,
-) -> String {
+fn preview_header(port: &impl PickerPort, session: &str, tab_id: &str, pane_id: &str) -> String {
     let columns = port
         .env_var("FZF_PREVIEW_COLUMNS")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(80);
 
     format!(
-        "\u{1b}[2mtype={kind}  session={session}  tab={tab_id}  pane={pane_id}\n\u{1b}[0m{}\n",
+        "\u{1b}[2mtype=pane  session={session}  tab={tab_id}  pane={pane_id}\n\u{1b}[0m{}\n",
         "-".repeat(columns)
     )
-}
-
-fn resolve_preview_pane(
-    port: &impl PickerPort,
-    kind: &str,
-    session: &str,
-    tab_id: &str,
-    pane_id: &str,
-) -> Option<String> {
-    match kind {
-        "pane" if !pane_id.is_empty() && pane_id != "-" => Some(pane_id.to_string()),
-        "tab" => selectable_preview_pane(port, session, Some(tab_id)),
-        "session" => selectable_preview_pane(port, session, None),
-        _ => None,
-    }
-}
-
-fn selectable_preview_pane(
-    port: &impl PickerPort,
-    session: &str,
-    tab_id: Option<&str>,
-) -> Option<String> {
-    // PERF: preview는 selection 이동마다 호출된다. 여기서는 전체 pane list를 한 번만
-    // 순회하고 focused pane 우선순위만 후처리해 fzf 입력 반응성을 유지한다.
-    let panes = port
-        .panes(session)
-        .into_iter()
-        .filter(selectable_terminal)
-        .filter(|pane| {
-            tab_id.is_none_or(|tab_id| {
-                pane.get("tab_id")
-                    .and_then(Value::as_u64)
-                    .map(|id| id.to_string())
-                    == Some(tab_id.to_string())
-            })
-        })
-        .collect::<Vec<_>>();
-
-    panes
-        .iter()
-        .find(|pane| pane.get("is_focused").and_then(Value::as_bool) == Some(true))
-        .or_else(|| panes.first())
-        .and_then(|pane| pane.get("id").and_then(Value::as_u64))
-        .map(|id| id.to_string())
 }
 
 fn session_candidates(port: &impl PickerPort) -> Result<Vec<Candidate>, String> {
@@ -692,10 +648,19 @@ mod tests {
     }
 
     #[test]
-    fn preview_resolves_tab_to_selectable_pane() {
-        let output = preview(&FakePort, "tab", "current", "0", "-", "-", "work");
+    fn preview_uses_session_and_tab_metadata() {
+        let session = preview(&FakePort, "session", "current", "-", "-", "-", "current");
+        let tab = preview(&FakePort, "tab", "current", "0", "-", "-", "work");
 
-        assert!(output.contains("type=tab  session=current  tab=0  pane=1"));
+        assert_eq!(session, "Session\ncurrent\n");
+        assert_eq!(tab, "Tab\ncurrent / work\n");
+    }
+
+    #[test]
+    fn preview_reads_the_selected_pane() {
+        let output = preview(&FakePort, "pane", "current", "0", "1", "-", "editor");
+
+        assert!(output.contains("type=pane  session=current  tab=0  pane=1"));
         assert!(output.contains("preview for current/1"));
     }
 
