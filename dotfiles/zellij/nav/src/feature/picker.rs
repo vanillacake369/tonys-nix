@@ -1,3 +1,4 @@
+use super::tab_preview::{self, TabSnapshot};
 use crate::domain::{Target, TargetKind};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -19,6 +20,7 @@ pub trait PickerPort: Sync {
     fn run_zellij_action(&self, action: PickerAction) -> bool;
     fn launch_session_manager(&self) -> bool;
     fn dump_screen(&self, session: &str, pane_id: &str) -> Option<String>;
+    fn tab_snapshot(&self, session: &str, tab_id: u64) -> Option<TabSnapshot>;
     fn select_candidate(
         &self,
         candidates: &str,
@@ -312,18 +314,7 @@ pub fn preview(
             preview_error("No session is associated with this candidate.")
         }
         "session" => format!("Session\n{}\n", session.escape_debug()),
-        "tab" => {
-            let title = if label.is_empty() || label == "-" {
-                tab_id
-            } else {
-                label
-            };
-            format!(
-                "Tab\n{} / {}\n",
-                session.escape_debug(),
-                title.escape_debug()
-            )
-        }
+        "tab" => tab_picker_preview(port, session, tab_id, label),
         "pane" => pane_preview(port, session, tab_id, pane_id),
         "" => preview_error("Unsupported candidate type: unknown"),
         other => preview_error(&format!("Unsupported candidate type: {other}")),
@@ -518,6 +509,31 @@ fn command_candidates() -> Vec<Candidate> {
         cwd: "-".to_string(),
     })
     .collect()
+}
+
+fn tab_picker_preview(port: &impl PickerPort, session: &str, tab_id: &str, title: &str) -> String {
+    let title = if title.is_empty() || title == "-" {
+        tab_id
+    } else {
+        title
+    };
+    let label = format!("{} / {}", session.escape_debug(), title.escape_debug());
+    let Some(snapshot) = tab_id
+        .parse()
+        .ok()
+        .and_then(|id| port.tab_snapshot(session, id))
+    else {
+        return preview_error(&format!("Unable to capture tab {label}."));
+    };
+    let dimension = |name, default, max| {
+        port.env_var(name)
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(default)
+            .clamp(1, max)
+    };
+    let columns = dimension("FZF_PREVIEW_COLUMNS", 80, 512);
+    let lines = dimension("FZF_PREVIEW_LINES", 24, 256);
+    tab_preview::render(snapshot, &label, columns, lines)
 }
 
 fn pane_preview(port: &impl PickerPort, session: &str, tab_id: &str, pane_id: &str) -> String {
@@ -824,6 +840,10 @@ mod tests {
             Some(format!("preview for {session}/{pane_id}\n"))
         }
 
+        fn tab_snapshot(&self, _session: &str, _tab_id: u64) -> Option<TabSnapshot> {
+            None
+        }
+
         fn select_candidate(
             &self,
             _candidates: &str,
@@ -902,12 +922,13 @@ mod tests {
     }
 
     #[test]
-    fn preview_uses_session_and_tab_metadata() {
+    fn preview_keeps_session_metadata_and_reports_a_missing_tab_snapshot() {
         let session = preview(&FakePort, "session", "current", "-", "-", "-", "current");
         let tab = preview(&FakePort, "tab", "current", "0", "-", "-", "work");
 
         assert_eq!(session, "Session\ncurrent\n");
-        assert_eq!(tab, "Tab\ncurrent / work\n");
+        assert!(tab.contains("Preview unavailable"));
+        assert!(tab.contains("current / work"));
     }
 
     #[test]

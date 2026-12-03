@@ -131,7 +131,7 @@ fn is_verified_helper(panes: &[Value], pane_number: &str) -> bool {
     })
 }
 
-pub(super) fn is_navigation_helper(pane: &Value, fields: &[&str]) -> bool {
+pub(crate) fn is_navigation_helper(pane: &Value, fields: &[&str]) -> bool {
     pane.get("is_floating").and_then(Value::as_bool) == Some(true)
         && pane.get("is_plugin").and_then(Value::as_bool) == Some(false)
         && fields

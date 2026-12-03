@@ -7,4 +7,5 @@ pub mod plugin_switch;
 pub mod record_current;
 pub mod repo;
 pub mod sidecar;
+pub mod tab_preview;
 pub mod toggle;

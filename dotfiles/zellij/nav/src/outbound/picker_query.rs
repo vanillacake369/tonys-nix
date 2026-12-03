@@ -1,11 +1,15 @@
 use crate::feature::picker::{PickerView, SessionSnapshot};
+use crate::feature::tab_preview::{Pane, TabSnapshot};
+use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::{net::UnixStream, process::CommandExt};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+
+const TAB_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) fn session_snapshot(deadline: Instant) -> Result<SessionSnapshot, String> {
     let mut command = Command::new("zellij");
@@ -13,7 +17,7 @@ pub(super) fn session_snapshot(deadline: Instant) -> Result<SessionSnapshot, Str
         .args(["list-sessions", "--no-formatting"])
         // The current marker suppresses the exited marker when both would match.
         .env_remove("ZELLIJ_SESSION_NAME");
-    let output = capture(command, deadline, true).map_err(|error| error.to_string())?;
+    let output = capture(command, deadline, true, usize::MAX).map_err(|error| error.to_string())?;
     if output.status.success() {
         let list = std::str::from_utf8(&output.stdout).map_err(|error| error.to_string())?;
         return parse_session_list(list);
@@ -97,26 +101,46 @@ pub(super) fn query_view(
     view: PickerView,
     deadline: Instant,
 ) -> Result<Vec<Value>, String> {
+    query_metadata(session, view, deadline, true)
+}
+
+fn query_metadata(
+    session: &str,
+    view: PickerView,
+    deadline: Instant,
+    own_process_group: bool,
+) -> Result<Vec<Value>, String> {
     let mut command = session_action(session);
     match view {
         PickerView::Tabs => command.args(["list-tabs", "--json"]),
         PickerView::Panes => command.args(["list-panes", "--all", "--json"]),
     };
-    let output = capture(command, deadline, true).map_err(|error| error.to_string())?;
-    if !output.status.success() {
+    let byte_limit = if own_process_group {
+        usize::MAX
+    } else {
+        TAB_CAPTURE_BYTES
+    };
+    let output = capture(command, deadline, own_process_group, byte_limit)
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() || (!own_process_group && !output.stderr.is_empty()) {
         return Err("Zellij metadata query failed".to_owned());
     }
     serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())
 }
 
 pub(super) fn session_action(session: &str) -> Command {
+    let mut command = session_command(session);
+    command.arg("action");
+    command
+}
+
+fn session_command(session: &str) -> Command {
     let mut command = Command::new("zellij");
     if session.starts_with('-') {
         command.arg(format!("--session={session}"));
     } else {
         command.args(["--session", session]);
     }
-    command.arg("action");
     command
 }
 
@@ -125,13 +149,145 @@ pub(super) fn dump_pane_screen(session: &str, pane_id: &str) -> Option<String> {
     command.args(["dump-screen", "--pane-id", pane_id, "--ansi"]);
     let deadline = Instant::now() + Duration::from_millis(300);
     // Keep the CLI in fzf's preview process group so changing selection can cancel it.
-    let output = capture(command, deadline, false).ok()?;
+    let output = capture(command, deadline, false, usize::MAX).ok()?;
     // Older CLI discovery can report a missing session on stderr and still exit successfully.
     (output.status.success() && output.stderr.is_empty())
         .then(|| String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-fn capture(mut command: Command, deadline: Instant, own_process_group: bool) -> io::Result<Output> {
+pub(super) fn tab_snapshot(session: &str, tab_id: u64) -> Option<TabSnapshot> {
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let helper = if std::env::var("ZELLIJ_NAV_HELPER").as_deref() == Ok("1")
+        && std::env::var("ZELLIJ_SESSION_NAME").as_deref() == Ok(session)
+    {
+        std::env::var("ZELLIJ_PANE_ID").ok().and_then(|id| {
+            id.strip_prefix("terminal_")
+                .unwrap_or(&id)
+                .parse::<u32>()
+                .ok()
+        })
+    } else {
+        None
+    };
+    // Stay in fzf's preview process group for both metadata and subscription.
+    let entries = query_metadata(session, PickerView::Panes, deadline, false).ok()?;
+    let mut panes: Vec<Pane> = entries
+        .into_iter()
+        .filter(|entry| entry.get("tab_id").and_then(Value::as_u64) == Some(tab_id))
+        .filter(|entry| {
+            !crate::feature::helper::is_navigation_helper(
+                entry,
+                &["pane_command", "terminal_command"],
+            )
+        })
+        .filter_map(|entry| serde_json::from_value::<Pane>(entry).ok())
+        .filter(|pane| {
+            !pane.is_suppressed
+                && !pane.is_collapsed
+                && pane.has_area()
+                && (pane.is_plugin || Some(pane.id) != helper)
+        })
+        .collect();
+    if panes.iter().any(|pane| pane.is_floating) {
+        let tabs = query_metadata(session, PickerView::Tabs, deadline, false).ok()?;
+        let floating_visible = tabs
+            .iter()
+            .find(|tab| tab.get("tab_id").and_then(Value::as_u64) == Some(tab_id))?
+            .get("are_floating_panes_visible")?
+            .as_bool()?;
+        if !floating_visible {
+            panes.retain(|pane| !pane.is_floating);
+        }
+    }
+    // A stacked pane may also carry the focused/fullscreen flag. The expanded pane has
+    // the largest geometry; unselectable chrome stays outside the fullscreen area.
+    if let Some(fullscreen) = panes
+        .iter()
+        .filter(|pane| pane.is_fullscreen)
+        .max_by_key(|pane| (pane.is_floating, pane.area()))
+        .map(|pane| (pane.is_floating, pane.key()))
+    {
+        let (floating, key) = fullscreen;
+        panes.retain(|pane| {
+            pane.key() == key
+                || (!floating && pane.is_floating)
+                || (!pane.is_floating && !pane.is_selectable)
+        });
+    }
+    panes.sort_by_key(|pane| (pane.is_floating, pane.is_floating && pane.is_focused));
+    let ids: BTreeSet<_> = panes
+        .iter()
+        .filter(|pane| pane.has_viewport())
+        .map(Pane::key)
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+
+    #[derive(Deserialize)]
+    struct PaneUpdate {
+        event: String,
+        pane_id: String,
+        is_initial: bool,
+        viewport: Vec<String>,
+    }
+
+    let mut viewports = HashMap::new();
+    let mut command = session_command(session);
+    command
+        .args(["subscribe", "--format", "json", "--ansi", "--pane-id"])
+        .args(&ids);
+    let _ = capture_until(command, deadline, false, TAB_CAPTURE_BYTES, |output| {
+        if let Some(last_line) = output.iter().rposition(|byte| *byte == b'\n') {
+            for line in output
+                .drain(..=last_line)
+                .as_slice()
+                .split(|byte| *byte == b'\n')
+            {
+                if let Ok(update) = serde_json::from_slice::<PaneUpdate>(line) {
+                    if update.event == "pane_update"
+                        && update.is_initial
+                        && ids.contains(&update.pane_id)
+                    {
+                        viewports.entry(update.pane_id).or_insert(update.viewport);
+                    }
+                }
+            }
+        }
+        viewports.len() == ids.len()
+    });
+    if viewports.is_empty() {
+        return None;
+    }
+    // A plugin can reply with an empty viewport if the server has no rendered client grid.
+    viewports.retain(|id, viewport| !viewport.is_empty() || !id.starts_with("plugin_"));
+    Some(TabSnapshot { panes, viewports })
+}
+
+enum Capture {
+    Exited(Output),
+    Ready,
+}
+
+fn capture(
+    command: Command,
+    deadline: Instant,
+    own_process_group: bool,
+    byte_limit: usize,
+) -> io::Result<Output> {
+    match capture_until(command, deadline, own_process_group, byte_limit, |_| false)? {
+        Capture::Exited(output) => Ok(output),
+        Capture::Ready => unreachable!("ordinary commands are read until exit"),
+    }
+}
+
+fn capture_until(
+    mut command: Command,
+    deadline: Instant,
+    own_process_group: bool,
+    byte_limit: usize,
+    mut ready: impl FnMut(&mut Vec<u8>) -> bool,
+) -> io::Result<Capture> {
     let (mut stdout, child_stdout) = UnixStream::pair()?;
     let (mut stderr, child_stderr) = UnixStream::pair()?;
     stdout.set_nonblocking(true)?;
@@ -152,18 +308,28 @@ fn capture(mut command: Command, deadline: Instant, own_process_group: bool) -> 
     let result = (|| {
         let mut output = Vec::new();
         let mut errors = Vec::new();
+        let mut remaining = byte_limit;
         loop {
-            read_available(&mut stdout, &mut output, deadline)?;
-            read_available(&mut stderr, &mut errors, deadline)?;
+            let read_stdout = read_available(&mut stdout, &mut output, deadline, &mut remaining);
+            if ready(&mut output) {
+                return Ok(Capture::Ready);
+            }
+            read_stdout?;
+            read_available(&mut stderr, &mut errors, deadline, &mut remaining)?;
             if let Some(status) = child.try_wait()? {
                 // Read any final writes made between the first reads and exit.
-                read_available(&mut stdout, &mut output, deadline)?;
-                read_available(&mut stderr, &mut errors, deadline)?;
-                return Ok(Output {
+                let read_stdout =
+                    read_available(&mut stdout, &mut output, deadline, &mut remaining);
+                if ready(&mut output) {
+                    return Ok(Capture::Ready);
+                }
+                read_stdout?;
+                read_available(&mut stderr, &mut errors, deadline, &mut remaining)?;
+                return Ok(Capture::Exited(Output {
                     status,
                     stdout: output,
                     stderr: errors,
-                });
+                }));
             }
             std::thread::sleep(
                 deadline
@@ -172,7 +338,7 @@ fn capture(mut command: Command, deadline: Instant, own_process_group: bool) -> 
             );
         }
     })();
-    if result.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
+    if !matches!(result, Ok(Capture::Exited(_))) && !matches!(child.try_wait(), Ok(Some(_))) {
         if own_process_group {
             // Metadata queries own their groups, including command wrappers and their workers.
             let _ = Command::new("kill")
@@ -192,6 +358,7 @@ fn read_available(
     stream: &mut UnixStream,
     output: &mut Vec<u8>,
     deadline: Instant,
+    remaining: &mut usize,
 ) -> io::Result<()> {
     let mut buffer = [0; 8192];
     loop {
@@ -200,7 +367,12 @@ fn read_available(
         }
         match stream.read(&mut buffer) {
             Ok(0) => return Ok(()),
-            Ok(count) => output.extend_from_slice(&buffer[..count]),
+            Ok(count) => {
+                *remaining = remaining
+                    .checked_sub(count)
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                output.extend_from_slice(&buffer[..count]);
+            }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
@@ -250,8 +422,32 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "sleep 10 & wait"]);
         let start = Instant::now();
-        let error = capture(command, start + Duration::from_millis(30), true).unwrap_err();
+        let error =
+            capture(command, start + Duration::from_millis(30), true, usize::MAX).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn stream_returns_after_first_frame_and_reaps_a_running_subscriber() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "echo \"$$\"; exec sleep 10"]);
+        let mut pid = None;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let result = capture_until(command, deadline, false, 100, |output| {
+            pid = std::str::from_utf8(output)
+                .ok()
+                .and_then(|output| output.strip_suffix('\n'))
+                .and_then(|output| output.parse::<u32>().ok());
+            pid.is_some()
+        })
+        .unwrap();
+        assert!(matches!(result, Capture::Ready));
+        let status = Command::new("kill")
+            .args(["-0", &pid.unwrap().to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success());
     }
 }

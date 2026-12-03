@@ -8,6 +8,7 @@ use crate::feature::plugin_switch::PluginSwitchPort;
 use crate::feature::record_current::RecordPort;
 use crate::feature::repo::RepoPort;
 use crate::feature::sidecar::{LaunchFailure, LaunchRequest, RunnerStatus, SidecarPort};
+use crate::feature::tab_preview::TabSnapshot;
 use crate::feature::toggle::{ApplyResult, LockGuard, Route, TogglePort};
 use lock::LeaseLock;
 use process::{
@@ -1185,6 +1186,10 @@ impl PickerPort for Runtime {
 
     fn dump_screen(&self, session: &str, pane_id: &str) -> Option<String> {
         picker_query::dump_pane_screen(session, pane_id)
+    }
+
+    fn tab_snapshot(&self, session: &str, tab_id: u64) -> Option<TabSnapshot> {
+        picker_query::tab_snapshot(session, tab_id)
     }
 
     fn select_candidate(
