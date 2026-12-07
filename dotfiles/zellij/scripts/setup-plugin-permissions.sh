@@ -27,26 +27,29 @@ trap 'rm -f "$tmp_file"' EXIT
 if [[ -f "$permission_file" ]]; then
   # 환경 변수로 전달해 AWK가 경로 안의 역슬래시를 재해석하지 않게 한다.
   ZELLIJ_SWITCHER_PATH="$switcher" ZELLIJ_NOTIFIER_PATH="$notifier" awk '
+    function manage(path) {
+      managed["\"" path "\" {"] = managed["\"file:" path "\" {"] = 1
+    }
     BEGIN {
-      switcher = ENVIRON["ZELLIJ_SWITCHER_PATH"]
-      notifier = ENVIRON["ZELLIJ_NOTIFIER_PATH"]
+      manage(ENVIRON["ZELLIJ_SWITCHER_PATH"])
+      manage(ENVIRON["ZELLIJ_NOTIFIER_PATH"])
     }
-    $0 == "\"" switcher "\" {" || $0 == "\"file:" switcher "\" {" ||
-    $0 == "\"" notifier "\" {" || $0 == "\"file:" notifier "\" {" { skip = 1; next }
-    skip {
-      if ($0 ~ /^[[:space:]]*}/) { skip = 0 }
-      next
-    }
-    { print }
+    $0 in managed { skip = 1 }
+    !skip
+    /^[[:space:]]*}/ { skip = 0 }
   ' "$permission_file" > "$tmp_file"
 fi
 
-for prefix in "" "file:"; do
-  printf '"%s" {\n' "$prefix$switcher"
-  printf '    ChangeApplicationState\n    ReadApplicationState\n    ReadCliPipes\n    RunCommands\n'
-  printf '}\n"%s" {\n' "$prefix$notifier"
-  printf '    ReadApplicationState\n    RunCommands\n'
+write_grant() {
+  printf '"%s" {\n' "$1"
+  shift
+  printf '    %s\n' "$@"
   printf '}\n'
+}
+
+for prefix in "" "file:"; do
+  write_grant "$prefix$switcher" ChangeApplicationState ReadApplicationState ReadCliPipes RunCommands
+  write_grant "$prefix$notifier" ReadApplicationState RunCommands
 done >> "$tmp_file"
 
 mv "$tmp_file" "$permission_file"

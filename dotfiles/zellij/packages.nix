@@ -9,47 +9,46 @@
   * WASM에는 기존 빌드와 같은 최종 stdenv의 OpenSSL을 연결한다.
   */
   wasmOpenSSL = pkgs.openssl_3_5;
-  zellijWasmToolchain = pkgs.rust-bin.stable.latest.default.override {
-    targets = ["wasm32-wasip1"];
+  wasmTarget = "wasm32-wasip1";
+  wasmToolchain = pkgs.rust-bin.stable.latest.default.override {
+    targets = [wasmTarget];
   };
-  zellijWasmRustPlatform = pkgs.makeRustPlatform {
-    cargo = zellijWasmToolchain;
-    rustc = zellijWasmToolchain;
+  wasmPlatform = pkgs.makeRustPlatform {
+    cargo = wasmToolchain;
+    rustc = wasmToolchain;
   };
   stockUnwrapped = assert pkgs.lib.assertMsg (pkgs.zellij-unwrapped.version == "0.46.0")
   "Zellij patches target 0.46.0. Refresh and verify the patches before upgrading.";
     pkgs.zellij-unwrapped;
-  zellijBuiltinPlugin = name: patch:
-    zellijWasmRustPlatform.buildRustPackage {
-      pname = "zellij-${name}";
-      inherit (stockUnwrapped) version src cargoDeps;
-      patches = [patch];
-      nativeBuildInputs = [pkgs.pkg-config];
-      buildInputs = [wasmOpenSSL];
-      OPENSSL_INCLUDE_DIR = "${wasmOpenSSL.dev}/include";
-      OPENSSL_LIB_DIR = "${wasmOpenSSL.out}/lib";
-      doCheck = false;
-      buildPhase = ''
-        runHook preBuild
-        cargo build --offline --locked --release --target wasm32-wasip1 --package ${name}
-        runHook postBuild
-      '';
-      installPhase = ''
-        runHook preInstall
-        install -Dm644 target/wasm32-wasip1/release/${name}.wasm "$out/share/zellij/plugins/${name}.wasm"
-        runHook postInstall
-      '';
-    };
-  zellijSessionManager = zellijBuiltinPlugin "session-manager" ./patches/zellij-session-manager.patch;
-  zellijBars = zellijBuiltinPlugin "bars" ./patches/zellij-bars.patch;
+  buildWasm = plugins: cargoFlags: attrs:
+    wasmPlatform.buildRustPackage (attrs
+      // {
+        nativeBuildInputs = [pkgs.pkg-config];
+        buildInputs = [wasmOpenSSL];
+        OPENSSL_INCLUDE_DIR = "${wasmOpenSSL.dev}/include";
+        OPENSSL_LIB_DIR = "${wasmOpenSSL.out}/lib";
+        doCheck = false;
+        buildPhase = ''
+          runHook preBuild
+          cargo build --offline --locked --release --target ${wasmTarget} ${pkgs.lib.escapeShellArgs cargoFlags}
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          for plugin in ${pkgs.lib.escapeShellArgs plugins}; do
+            install -Dm644 "target/${wasmTarget}/release/$plugin.wasm" "$out/share/zellij/plugins/$plugin.wasm"
+          done
+          runHook postInstall
+        '';
+      });
+  builtinNames = ["bars" "session-manager"];
+  builtinPlugins = buildWasm builtinNames (builtins.concatMap (name: ["--package" name]) builtinNames) {
+    pname = "zellij-builtin-plugins";
+    inherit (stockUnwrapped) version src cargoDeps;
+    patches = [./builtin-ui.patch];
+  };
   managedUnwrapped = stockUnwrapped.overrideAttrs (old: {
-    patches =
-      (old.patches or [])
-      ++ [
-        ./patches/zellij-wezterm-client.patch
-        ./patches/zellij-picker-query.patch
-        ./patches/zellij-root-attention.patch
-      ];
+    patches = (old.patches or []) ++ [./native.patch];
     /*
     * 숨긴 bar와 세션 관리는 내장 플러그인 ID와 권한을 사용한다.
     * Zellij가 컴파일에 포함하는 위치에 수정된 WASM을 배치한다.
@@ -57,8 +56,7 @@
     postPatch =
       old.postPatch
       + ''
-        cp ${zellijSessionManager}/share/zellij/plugins/session-manager.wasm zellij-utils/assets/plugins/session-manager.wasm
-        cp ${zellijBars}/share/zellij/plugins/bars.wasm zellij-utils/assets/plugins/bars.wasm
+        cp ${builtinPlugins}/share/zellij/plugins/*.wasm zellij-utils/assets/plugins/
       '';
   });
 in {
@@ -71,27 +69,11 @@ in {
     cargoLock.lockFile = ./nav/Cargo.lock;
   };
 
-  navPlugins = zellijWasmRustPlatform.buildRustPackage {
+  navPlugins = buildWasm ["zellij-nav-switcher" "zellij-nav-notifier"] [] {
     pname = "zellij-nav-plugins";
     version = "0.1.0";
     src = cleanRustSource ./nav-plugins;
     cargoLock.lockFile = ./nav-plugins/Cargo.lock;
-    nativeBuildInputs = [pkgs.pkg-config];
-    buildInputs = [wasmOpenSSL];
-    OPENSSL_INCLUDE_DIR = "${wasmOpenSSL.dev}/include";
-    OPENSSL_LIB_DIR = "${wasmOpenSSL.out}/lib";
-    doCheck = false;
-    buildPhase = ''
-      runHook preBuild
-      cargo build --offline --locked --release --target wasm32-wasip1
-      runHook postBuild
-    '';
-    installPhase = ''
-      runHook preInstall
-      install -Dm644 target/wasm32-wasip1/release/zellij-nav-switcher.wasm "$out/share/zellij/plugins/zellij-nav-switcher.wasm"
-      install -Dm644 target/wasm32-wasip1/release/zellij-nav-notifier.wasm "$out/share/zellij/plugins/zellij-nav-notifier.wasm"
-      runHook postInstall
-    '';
   };
 
   zestty = pkgs.stdenvNoCC.mkDerivation {

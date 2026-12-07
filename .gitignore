@@ -48,6 +48,8 @@ secrets/*
 **/codex*
 **/agent*
 **/*agent*
+!/dotfiles/zellij/nav/src/agent_notify.rs
+!/dotfiles/zellij/nav/src/agent_status.rs
 **/.env.local
 **/langchain*
 **/llamaindex*

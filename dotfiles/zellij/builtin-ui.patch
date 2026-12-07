@@ -1,0 +1,123 @@
+diff --git a/default-plugins/bars/src/compact_bar/line.rs b/default-plugins/bars/src/compact_bar/line.rs
+index 7cd92ce..e27790a 100644
+--- a/default-plugins/bars/src/compact_bar/line.rs
++++ b/default-plugins/bars/src/compact_bar/line.rs
+@@ -508,7 +508,7 @@ impl<'a> TabLinePrefixBuilder<'a> {
+     }
+
+     fn create_mode_part(&self, mode: InputMode, used_len: usize) -> Option<LinePart> {
+-        let mode_text = format!(" {} ", format!("{:?}", mode).to_uppercase());
++        let mode_text = format!(" {} ", crate::mode_hints::mode_label(mode));
+         let mode_len = display_width(&mode_text);
+
+         if self.cols.saturating_sub(used_len) >= mode_len {
+diff --git a/default-plugins/bars/src/compact_bar/mod.rs b/default-plugins/bars/src/compact_bar/mod.rs
+index ee90bdf..8377889 100644
+--- a/default-plugins/bars/src/compact_bar/mod.rs
++++ b/default-plugins/bars/src/compact_bar/mod.rs
+@@ -1044,7 +1044,18 @@ impl CompactBar {
+                 return;
+             }
+
++            let attention_needed: usize = client
++                .tabs
++                .iter()
++                .map(|tab| tab.attention.counts.needs_you + tab.attention.counts.failed)
++                .sum();
++            let badge = match (cols, attention_needed) {
++                (0..=39, _) | (_, 0) => String::new(),
++                (_, 1..=99) => format!(" !{attention_needed} "),
++                _ => " !99+ ".to_owned(),
++            };
+             let compose = |hovered: Option<CompactRegion>| {
++                let cols = cols - badge.len();
+                 let tab_data = prepare_tab_data(client, hovered, cols);
+                 let rendered_tabs: Vec<String> =
+                     tab_data.tabs.iter().map(|t| t.part.clone()).collect();
+@@ -1106,7 +1117,7 @@ impl CompactBar {
+                 .iter()
+                 .fold(String::new(), |acc, part| acc + &part.part);
+
+-            render_background_with_text(&mode_info, &output);
++            render_background_with_text(&mode_info, &(output + &badge));
+         }
+     }
+ }
+diff --git a/default-plugins/bars/src/mode_hints.rs b/default-plugins/bars/src/mode_hints.rs
+index faa87c1..577ab8d 100644
+--- a/default-plugins/bars/src/mode_hints.rs
++++ b/default-plugins/bars/src/mode_hints.rs
+@@ -12,7 +12,10 @@ pub struct ModeHints {
+ }
+
+ pub fn mode_label(mode: InputMode) -> String {
+-    format!("{:?}", mode).to_uppercase()
++    match mode {
++        InputMode::Tmux => "AGENT".to_owned(),
++        _ => format!("{mode:?}").to_uppercase(),
++    }
+ }
+
+ fn content_size(mode_info: &ModeInfo) -> (usize, usize) {
+diff --git a/default-plugins/bars/src/status_bar/first_line.rs b/default-plugins/bars/src/status_bar/first_line.rs
+index 4727d6f..4aae9a4 100644
+--- a/default-plugins/bars/src/status_bar/first_line.rs
++++ b/default-plugins/bars/src/status_bar/first_line.rs
+@@ -55,7 +55,7 @@ impl KeyShortcut {
+             KeyAction::Quit => String::from("QUIT"),
+             KeyAction::Session => String::from("SESSION"),
+             KeyAction::Move => String::from("MOVE"),
+-            KeyAction::Tmux => String::from("TMUX"),
++            KeyAction::Tmux => crate::mode_hints::mode_label(InputMode::Tmux),
+         }
+     }
+     pub fn with_shortened_modifiers(&self, common_modifiers: &Vec<KeyModifier>) -> String {
+@@ -113,7 +113,7 @@ impl KeyShortcut {
+             KeyAction::Quit => String::from("Qu"),
+             KeyAction::Session => String::from("Se"),
+             KeyAction::Move => String::from("Mo"),
+-            KeyAction::Tmux => String::from("Tm"),
++            KeyAction::Tmux => String::from("Ag"),
+         }
+     }
+ }
+diff --git a/default-plugins/session-manager/src/main.rs b/default-plugins/session-manager/src/main.rs
+index bc1d5be..12983c8 100644
+--- a/default-plugins/session-manager/src/main.rs
++++ b/default-plugins/session-manager/src/main.rs
+@@ -70,6 +70,7 @@ pub(crate) struct State {
+     pub(crate) colors: Colors,
+     pub(crate) is_welcome_screen: bool,
+     is_multi_screen: bool,
++    sessions_only: bool,
+     pub(crate) single_screen_state: SingleScreenState,
+     pub(crate) show_kill_all_sessions_warning: bool,
+     pub(crate) pending_delete_exited: bool,
+@@ -162,6 +163,9 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
+
+ impl ZellijPlugin for State {
+     fn load(&mut self, configuration: BTreeMap<String, String>) {
++        self.sessions_only = configuration
++            .get("sessions_only")
++            .is_some_and(|value| value == "true");
+         self.is_welcome_screen = configuration
+             .get("welcome_screen")
+             .map(|v| v == "true")
+@@ -3720,11 +3724,12 @@ impl State {
+         !self.is_welcome_screen && !self.attention_disabled()
+     }
+     fn attention_disabled(&self) -> bool {
+-        self.inbox
+-            .global
+-            .as_ref()
+-            .map(|global| global.attention_disabled)
+-            .unwrap_or(false)
++        self.sessions_only
++            || self
++                .inbox
++                .global
++                .as_ref()
++                .is_some_and(|global| global.attention_disabled)
+     }
+     fn shows_ages(&self) -> bool {
+         self.panel.size == Some(PanelSize::Card) || self.inbox_is_shown()

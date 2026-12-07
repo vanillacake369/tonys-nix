@@ -76,7 +76,6 @@
 
     localDarwinConfig = builtins.getEnv "TONYS_NIX_DARWIN_LOCAL_CONFIG";
     localDarwinModule = builtins.getEnv "TONYS_NIX_DARWIN_LOCAL_MODULE";
-    collectTests = (import ./lib/collect-tests.nix {inherit lib;}) ./tests;
     treefmtEval =
       forAllSystems (system:
         treefmt-nix.lib.evalModule nixpkgs.legacyPackages.${system} ./treefmt.nix);
@@ -113,7 +112,6 @@
 
     checks = forAllSystems (system: let
       inherit (builders.mkSystem system) pkgs;
-      tests = collectTests {inherit lib;};
       homeConfigs =
         lib.mapAttrs (
           profileName: _: homeConfigurations."hm-${profileName}-${system}"
@@ -121,29 +119,10 @@
         userProfiles;
     in
       {
-        guard-tests = let
-          zellijChecks = lib.concatLists (lib.mapAttrsToList (
-              profile: homeConfig:
-                lib.mapAttrsToList (
-                  name: pass:
-                    if pass
-                    then true
-                    else throw "FAIL: ${profile} Zellij ${name}"
-                ) (import ./tests/zellij/package-wiring.nix {
-                  inherit lib pkgs;
-                  stockPkgs = nixpkgs.legacyPackages.${system};
-                  homeConfig = homeConfig.config;
-                })
-            )
-            homeConfigs);
-          summary = {
-            total = tests.summary.total + builtins.length zellijChecks;
-            passed = tests.summary.passed + builtins.length (builtins.filter lib.id zellijChecks);
-          };
-        in
-          pkgs.runCommand "guard-tests" {} ''
-            echo '${builtins.toJSON summary}' > "$out"
-          '';
+        guard-tests = import ./tests/run.nix {
+          inherit lib pkgs homeConfigs;
+          stockPkgs = nixpkgs.legacyPackages.${system};
+        };
         formatting = treefmtEval.${system}.config.build.check self;
       }
       // lib.optionalAttrs (builtins.elem system homeActivationCheckSystems) {

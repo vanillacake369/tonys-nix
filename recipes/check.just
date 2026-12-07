@@ -3,22 +3,21 @@ check target="all":
     #!/usr/bin/env bash
     set -euo pipefail
     case {{ quote(target) }} in
-      all) just lint && just test ;;
+      all) just lint && just test && just _test-builds ;;
       core)
         just _bootstrap-core
         just lint
         just _test-guard
         ;;
-      flake) just _test-flake ;;
+      flake) just _test-guard && just _test-builds ;;
       hooks) just test-hooks ;;
       lint) just lint ;;
       *) echo "[x] Expected: just check {all|core|flake|hooks|lint}" >&2; exit 2 ;;
     esac
 
-# Run guard tests (nix eval) + shell hook tests (bats).
-[private]
-test: test-hooks
-    just _test-flake
+# Run Nix guards, Rust unit tests and shell integration tests.
+test: _test-guard
+    just _test-runtime all
 
 # Guard 빌드는 테스트 요약을 생성한다.
 # 요약의 총계와 통과 개수를 비교해 recipe의 종료 상태를 결정한다.
@@ -38,7 +37,7 @@ _test-guard:
 
 # Build every flake check for the current system.
 [private]
-_test-flake: _test-guard
+_test-builds:
     #!/usr/bin/env bash
     set -euo pipefail
     if command -v jq >/dev/null 2>&1; then
@@ -54,16 +53,22 @@ _test-flake: _test-guard
           nix build ".#checks.{{ SYSTEM_ARCH }}.$check" --no-link
         done
 
-# Run shell hook tests (bats). Falls back to `nix run` when bats is unbuilt.
+# Run only the shell integration tests.
 [private]
 test-hooks:
+    just _test-runtime shell
+
+[private]
+_test-runtime suite:
     #!/usr/bin/env bash
-    hook_tests="$(find tests/hooks -maxdepth 1 -type f -name '*.bats' | sort)"
-    if command -v bats &>/dev/null; then
-      bats $hook_tests
-    else
-      nix run nixpkgs#bats -- $hook_tests
-    fi
+    set -euo pipefail
+    for tool in bats cargo rustc fish jq rg; do
+      if ! command -v "$tool" >/dev/null; then
+        exec nix shell --inputs-from . nixpkgs#{bats,cargo,rustc,fish,jq,ripgrep} \
+          --command bash tests/run.sh {{ quote(suite) }}
+      fi
+    done
+    exec bash tests/run.sh {{ quote(suite) }}
 
 # Run linters and the flake's configured formatter check.
 [private]

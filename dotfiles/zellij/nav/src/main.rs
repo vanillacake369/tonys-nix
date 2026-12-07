@@ -1,7 +1,21 @@
+mod agent_notify;
+mod agent_status;
 mod cli;
-mod domain;
-mod feature;
-mod outbound;
+mod diagnose;
+mod helper;
+mod navigation;
+mod navigation_runtime;
+mod picker;
+mod picker_query;
+mod picker_rows;
+mod picker_runtime;
+mod plugin_switch;
+mod process;
+mod project;
+mod runtime;
+mod sidecar;
+mod tab_preview;
+mod target;
 
 use std::process::ExitCode;
 

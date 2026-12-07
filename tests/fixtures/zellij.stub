@@ -1,0 +1,435 @@
+#!/usr/bin/env bash
+printf 'zellij %s\n' "$*" >>"${ZELLIJ_STUB_LOG:?}"
+
+session="${ZELLIJ_SESSION_NAME:-current}"
+if [ "${1:-}" = "--session" ]; then
+  session="$2"
+  shift 2
+fi
+
+if [ "${1:-}" = "list-sessions" ]; then
+  if [ "${ZELLIJ_STUB_BATCH:-}" = "1" ] && [ "${ZELLIJ_NAV_PICKER_QUERY:-}" = "panes" ]; then
+    printf '%s\n' '{"version":1,"unavailable":1,"sessions":[{"name":"healthy","tabs":null,"panes":[{"id":14,"tab_id":0,"title":"surviving-pane","is_selectable":true,"is_plugin":false,"exited":false}]}]}'
+    exit 0
+  fi
+  cat <<'SESSIONS'
+current [Created 1s ago] (current)
+target [Created 1s ago]
+old [Created 1s ago] (EXITED - attach to resurrect)
+SESSIONS
+  [ -f "${ZELLIJ_STUB_CREATED_SESSIONS:?}" ] && cat "$ZELLIJ_STUB_CREATED_SESSIONS"
+  exit 0
+fi
+
+if [ "$session" = "${ZELLIJ_STUB_PICKER_FAILED_SESSION:-}" ] &&
+   [ "${1:-}" = action ] &&
+   [[ "${2:-}" == list-tabs || "${2:-}" == list-panes ]]; then
+  exit 1
+fi
+
+if [ "${1:-}" = "attach" ] && [ "${2:-}" = "--create-background" ]; then
+  if [ -n "${ZELLIJ_STUB_CREATE_FAIL_PATTERN:-}" ] && [[ "$3" == *"$ZELLIJ_STUB_CREATE_FAIL_PATTERN"* ]]; then
+    exit 1
+  fi
+  printf '%s [Created 0s ago]\n' "$3" >>"${ZELLIJ_STUB_CREATED_SESSIONS:?}"
+  exit 0
+fi
+
+if [ "${1:-}" = "action" ] && [ "${2:-}" = "list-panes" ]; then
+  if [ "${ZELLIJ_STUB_AGENTS:-0}" = "1" ]; then
+    if [ -n "${WORK_AGENT_GONE:-}" ] && [ -e "$WORK_AGENT_GONE" ]; then
+      printf '[]\n'
+      exit 0
+    fi
+    cat <<'JSON'
+[
+  {"id":1,"tab_id":0,"tab_name":"Work","title":"agent","is_selectable":true,"is_plugin":false,"exited":false,
+   "program_status":[{"app":"codex","id":null,"state":"Working","title":"리뷰 수정 반영"}]},
+  {"id":2,"tab_id":0,"tab_name":"Work","title":"agent","is_selectable":true,"is_plugin":false,"exited":false,
+   "program_status":[{"app":"claude","id":null,"state":"Blocked","kind":"Question","msg":"fixture-secret-message"}]},
+  {"id":3,"tab_id":0,"tab_name":"Work","title":"agent","is_selectable":true,"is_plugin":false,"exited":false,
+   "terminal_command":"/path/kiro-cli chat","program_status":[{"app":"kiro","id":"child","state":"Done"}]},
+  {"id":4,"tab_id":0,"tab_name":"Work","title":"shell","is_selectable":true,"is_plugin":false,"exited":false,
+   "attention":{"status":"NeedsYou","source":"Bell"}}
+]
+JSON
+    exit 0
+  fi
+
+  if [ "${ZELLIJ_STUB_HELPER_SELF:-0}" = "1" ]; then
+    cat <<JSON
+[
+  {
+    "id": 42,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "zellij-context-toggle",
+    "pane_command": "zellij-context-toggle",
+    "terminal_command": "zellij-context-toggle",
+    "pane_cwd": "/tmp",
+    "is_focused": true,
+    "is_floating": true,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": true
+  },
+  {
+    "id": 7,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "underlying",
+    "pane_command": "bash",
+    "terminal_command": "bash",
+    "pane_cwd": "/work",
+    "is_focused": false,
+    "is_floating": false,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  }
+]
+JSON
+    exit 0
+  fi
+
+  if [ "${ZELLIJ_STUB_PROTECTED_SELF:-0}" = "1" ]; then
+    cat <<JSON
+[
+  {
+    "id": 1,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "protected-shell",
+    "pane_command": "protected-shell",
+    "terminal_command": "protected-shell",
+    "pane_cwd": "/work",
+    "is_focused": true,
+    "is_floating": false,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  }
+]
+JSON
+    exit 0
+  fi
+
+  if [ "${ZELLIJ_STUB_PROTECTED_TERMINAL_COMMAND:-0}" = "1" ]; then
+    cat <<JSON
+[
+  {
+    "id": 1,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "sleep 1",
+    "pane_command": "sleep 1",
+    "terminal_command": "protected-shell",
+    "pane_cwd": "/work",
+    "is_focused": false,
+    "is_floating": false,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  },
+  {
+    "id": 2,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "zellij-pane-picker",
+    "pane_command": "zellij-pane-picker",
+    "terminal_command": "zellij-pane-picker",
+    "pane_cwd": "/tmp",
+    "is_focused": true,
+    "is_floating": true,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  }
+]
+JSON
+    exit 0
+  fi
+
+  if [ "${ZELLIJ_STUB_MULTI_FOCUS:-0}" = "1" ]; then
+    cat <<JSON
+[
+  {
+    "id": 7,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "other-focused",
+    "pane_command": "bash",
+    "terminal_command": "bash",
+    "pane_cwd": "/other",
+    "is_focused": true,
+    "is_floating": false,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  },
+  {
+    "id": 9,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "self",
+    "pane_command": "protected-shell",
+    "terminal_command": "protected-shell",
+    "pane_cwd": "/self",
+    "is_focused": true,
+    "is_floating": false,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  }
+]
+JSON
+    exit 0
+  fi
+
+  if [ "${ZELLIJ_STUB_HELPER_FOCUS:-0}" = "1" ]; then
+    if grep -q "zellij action focus-previous-pane" "${ZELLIJ_STUB_LOG:?}" 2>/dev/null; then
+      cat <<JSON
+[
+  {
+    "id": 42,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "helper",
+    "pane_command": "zellij-context-toggle",
+    "terminal_command": "zellij-context-toggle",
+    "pane_cwd": "/tmp",
+    "is_focused": false,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  },
+  {
+    "id": 7,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "underlying",
+    "pane_command": "bash",
+    "terminal_command": "bash",
+    "pane_cwd": "/work",
+    "is_focused": true,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  }
+]
+JSON
+    else
+      cat <<JSON
+[
+  {
+    "id": 42,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "helper",
+    "pane_command": "zellij-context-toggle",
+    "terminal_command": "zellij-context-toggle",
+    "pane_cwd": "/tmp",
+    "is_focused": true,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  },
+  {
+    "id": 7,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "underlying",
+    "pane_command": "bash",
+    "terminal_command": "bash",
+    "pane_cwd": "/work",
+    "is_focused": false,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  }
+]
+JSON
+    fi
+    exit 0
+  fi
+
+  if [ "${ZELLIJ_STUB_HELPER_FOCUS_WITH_UNFOCUSED_CDX:-0}" = "1" ]; then
+    if grep -q "zellij action focus-previous-pane" "${ZELLIJ_STUB_LOG:?}" 2>/dev/null; then
+      cat <<JSON
+[
+  {
+    "id": 42,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "helper",
+    "pane_command": "zellij-context-toggle",
+    "terminal_command": "zellij-context-toggle",
+    "pane_cwd": "/tmp",
+    "is_focused": false,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  },
+  {
+    "id": 7,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "underlying",
+    "pane_command": "bash",
+    "terminal_command": "bash",
+    "pane_cwd": "/work",
+    "is_focused": true,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  },
+  {
+    "id": 9,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "cdx",
+    "pane_command": "cdx",
+    "terminal_command": "cdx",
+    "pane_cwd": "/work",
+    "is_focused": false,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  }
+]
+JSON
+    else
+      cat <<JSON
+[
+  {
+    "id": 42,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "helper",
+    "pane_command": "zellij-context-toggle",
+    "terminal_command": "zellij-context-toggle",
+    "pane_cwd": "/tmp",
+    "is_focused": true,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  },
+  {
+    "id": 7,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "underlying",
+    "pane_command": "bash",
+    "terminal_command": "bash",
+    "pane_cwd": "/work",
+    "is_focused": false,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  },
+  {
+    "id": 9,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "cdx",
+    "pane_command": "cdx",
+    "terminal_command": "cdx",
+    "pane_cwd": "/work",
+    "is_focused": false,
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  }
+]
+JSON
+    fi
+    exit 0
+  fi
+
+  floating_self=false
+  [ "${ZELLIJ_STUB_FLOATING_SELF:-0}" = "1" ] && floating_self=true
+  cat <<JSON
+[
+  {
+    "id": 1,
+    "tab_id": 0,
+    "tab_name": "Main",
+    "title": "${session}-shell",
+    "pane_command": "bash",
+    "terminal_command": "bash",
+    "pane_cwd": "/tmp",
+    "is_focused": true,
+    "is_floating": ${floating_self},
+    "is_plugin": false,
+    "is_selectable": true,
+    "exited": false
+  }
+]
+JSON
+  exit 0
+fi
+
+if [ "${1:-}" = "action" ] && [ "${2:-}" = "pipe" ] &&
+   [ "${4:-}" = zellij-nav-agent-open ]; then
+  printf 'ok:queued\n'
+  exit 0
+fi
+
+if [ "${1:-}" = "action" ] && [ "${2:-}" = "list-tabs" ]; then
+  printf '[{"tab_id":0,"position":0,"name":"Main"},{"tab_id":9,"position":1,"name":"Second"}]\n'
+  exit 0
+fi
+
+if [ "${1:-}" = "action" ] && [ "${2:-}" = "list-clients" ]; then
+  if [ "$session" = "target" ]; then
+    if [ -f "${ZELLIJ_STUB_START_ATTACHED_FILE:?}" ]; then
+      cat <<'CLIENTS'
+CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND
+2         terminal_99    zellij attach target
+CLIENTS
+    else
+      cat <<'CLIENTS'
+CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND
+CLIENTS
+    fi
+    exit 0
+  fi
+  if [ "${ZELLIJ_STUB_PROTECTED_SELF:-0}" = "1" ]; then
+    cat <<'CLIENTS'
+CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND
+1         terminal_1     protected-shell --test-mode
+CLIENTS
+  else
+    cat <<'CLIENTS'
+CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND
+1         terminal_1     bash
+CLIENTS
+  fi
+  exit 0
+fi
+
+if [ "${1:-}" = "action" ] && [ "${2:-}" = "dump-screen" ]; then
+  if [ -n "${ZELLIJ_STUB_PREVIEW_DELAY:-}" ]; then
+    exec sleep "$ZELLIJ_STUB_PREVIEW_DELAY"
+  fi
+  if [ "${ZELLIJ_STUB_PREVIEW_STALE:-}" = "$session" ]; then
+    printf 'unrelated session\n'
+    printf 'Session %s not found.\n' "$session" >&2
+    exit 0
+  fi
+  printf 'preview for %s\n' "$session"
+  exit 0
+fi
+
+if [ "${1:-}" = "action" ]; then
+  if [ "${2:-}" = "start-or-reload-plugin" ]; then
+    if [ "${ZELLIJ_STUB_PLUGIN_FAIL:-0}" = "1" ]; then
+      printf 'stub plugin failed\n' >&2
+      exit 1
+    fi
+    printf 'plugin_55\n'
+  fi
+  exit 0
+fi
+
+exit 0

@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+printf 'wezterm %s\n' "$*" >>"${ZELLIJ_STUB_LOG:?}"
+
+write_sidecar_status_from_layout_args() {
+  layout=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--new-session-with-layout" ]; then
+      layout="$arg"
+      break
+    fi
+    prev="$arg"
+  done
+  if [ -n "$layout" ] && [ -f "$layout" ]; then
+    cp "$layout" "${ZELLIJ_STUB_LAYOUT_COPY:?}"
+    status_file="$(awk -F '"' '/args "--runner"/ { print $6; exit }' "$layout")"
+    [ -n "$status_file" ] && printf 'ok\n' > "$status_file"
+  fi
+}
+
+if [ "${1:-}" = "cli" ] && [ "${2:-}" = "spawn" ]; then
+  if [ "${ZELLIJ_STUB_WEZTERM_CLI_FAIL:-0}" = "1" ]; then
+    printf 'stub cli spawn failed\n' >&2
+    exit 1
+  fi
+  previous=""
+  for arg in "$@"; do
+    if [ "$previous" = "attach" ] && [ "$arg" = "target" ]; then
+      touch "${ZELLIJ_STUB_START_ATTACHED_FILE:?}"
+      break
+    fi
+    previous="$arg"
+  done
+  write_sidecar_status_from_layout_args "$@"
+  printf '99\n'
+  exit 0
+fi
+
+if [ "${1:-}" = "start" ]; then
+  prev=""
+  status_file=""
+  for arg in "$@"; do
+    if [ "$prev" = "zellij-nav-attach" ]; then
+      status_file="$arg"
+      break
+    fi
+    prev="$arg"
+  done
+  [ -n "$status_file" ] && printf 'ok\n' > "$status_file"
+  touch "${ZELLIJ_STUB_START_ATTACHED_FILE:?}"
+  exit 0
+fi
+
+exit 1

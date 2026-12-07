@@ -25,8 +25,8 @@ jobs:
         with:
           extra_nix_config: |
             access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
-      - name: Guard tests
-        run: nix shell nixpkgs#just --command just _test-guard
+      - name: Guard and integration tests
+        run: nix shell --inputs-from . nixpkgs#just --command just test
 
   build-check:
     runs-on: ubuntu-latest

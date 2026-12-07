@@ -1,14 +1,12 @@
-use crate::{feature, outbound};
+use crate::picker::{self, PreviewArgs};
+use crate::process::CommandOutput;
+use crate::runtime::Runtime;
+use crate::{diagnose, helper, navigation, plugin_switch, project, sidecar};
 use std::path::Path;
 use std::process::ExitCode;
 
 pub fn run(raw_args: Vec<String>) -> ExitCode {
-    if let Some(result) = ScriptAlias::parse(&raw_args).map(|alias| alias.execute(&raw_args)) {
-        return exit(result);
-    }
-
-    let result = CliCommand::parse(raw_args).and_then(|command| command.execute());
-    exit(result)
+    exit(CliCommand::parse(raw_args).and_then(CliCommand::execute))
 }
 
 enum CliCommand {
@@ -41,7 +39,7 @@ enum CliCommand {
     PickerCommand {
         command_id: String,
     },
-    PickerPreview(PickerPreviewArgs),
+    PickerPreview(PreviewArgs),
     PickerRun {
         mode: String,
         preview_program: String,
@@ -61,15 +59,6 @@ enum CliCommand {
     SidecarRun(SwitchArgs),
 }
 
-struct PickerPreviewArgs {
-    kind: String,
-    session: String,
-    tab_id: String,
-    pane_id: String,
-    command_id: String,
-    label: String,
-}
-
 struct SwitchArgs {
     session: String,
     kind: String,
@@ -77,21 +66,23 @@ struct SwitchArgs {
     pane_id: String,
 }
 
-enum ScriptAlias {
-    PanePicker,
-    ContextToggle,
-    DiagnoseContext,
-    PluginSwitch,
-    Sidecar,
-}
-
 impl CliCommand {
     fn parse(raw_args: Vec<String>) -> Result<Self, String> {
-        let mut args = raw_args.into_iter().skip(1);
-        let command = args.next();
-        if let Some(project_command) = Self::parse_project(command.as_deref(), &mut args) {
-            return Ok(project_command);
+        let mut args = raw_args.into_iter();
+        let argv0 = args.next().unwrap_or_default();
+        let binary = Path::new(&argv0).file_name().and_then(|name| name.to_str());
+        match binary {
+            Some("zellij-pane-picker") => return Ok(Self::picker_alias(argv0, args)),
+            Some("zellij-context-toggle") => return Ok(Self::ContextToggleRun),
+            Some("zellij-nav-diagnose-context") => return Ok(Self::Diagnose),
+            Some("zellij-nav-plugin-switch") => {
+                return Ok(Self::PluginSwitch(SwitchArgs::from_args(args)))
+            }
+            Some("zellij-nav-sidecar") => return Ok(Self::SidecarRun(SwitchArgs::from_args(args))),
+            _ => {}
         }
+
+        let command = args.next();
 
         match command.as_deref() {
             Some("toggle") => Ok(Self::Toggle),
@@ -110,14 +101,7 @@ impl CliCommand {
             Some("picker-command") => Ok(Self::PickerCommand {
                 command_id: args.next().unwrap_or_default(),
             }),
-            Some("picker-preview") => Ok(Self::PickerPreview(PickerPreviewArgs {
-                kind: args.next().unwrap_or_default(),
-                session: args.next().unwrap_or_default(),
-                tab_id: args.next().unwrap_or_default(),
-                pane_id: args.next().unwrap_or_default(),
-                command_id: args.next().unwrap_or_default(),
-                label: args.next().unwrap_or_default(),
-            })),
+            Some("picker-preview") => Ok(Self::PickerPreview(preview_args(args))),
             Some("picker-run") => Ok(Self::PickerRun {
                 mode: args.next().unwrap_or_else(|| "--all".to_string()),
                 preview_program: args
@@ -145,75 +129,75 @@ impl CliCommand {
                 })
             }
             Some("sidecar-run") => Ok(Self::SidecarRun(SwitchArgs::from_args(args))),
+            Some("navigate") => Ok(Self::Navigate {
+                target_json: args.next().unwrap_or_default(),
+            }),
+            Some("record-current") => Ok(Self::RecordCurrent {
+                reason: args.next().unwrap_or_else(|| "external".to_string()),
+            }),
+            Some("repo") => Ok(match args.next() {
+                Some(repo) => Self::RepoTo { repo },
+                None => Self::Repo,
+            }),
+            Some("repo-to") => Ok(Self::RepoTo {
+                repo: args.next().unwrap_or_default(),
+            }),
+            Some("projects") if args.next().as_deref() == Some("--json") => Ok(Self::ProjectsJson),
+            Some("auto-project") => Ok(Self::AutoProject),
+            Some("reload-projects") => Ok(Self::ReloadProjects),
             _ => Err(usage()),
         }
     }
 
-    fn parse_project(
-        command: Option<&str>,
-        args: &mut impl Iterator<Item = String>,
-    ) -> Option<Self> {
-        match command {
-            Some("navigate") => Some(Self::Navigate {
-                target_json: args.next().unwrap_or_default(),
-            }),
-            Some("record-current") => Some(Self::RecordCurrent {
-                reason: args.next().unwrap_or_else(|| "external".to_string()),
-            }),
-            Some("repo") => Some(match args.next() {
-                Some(repo) => Self::RepoTo { repo },
-                None => Self::Repo,
-            }),
-            Some("repo-to") => Some(Self::RepoTo {
-                repo: args.next().unwrap_or_default(),
-            }),
-            Some("projects") if args.next().as_deref() == Some("--json") => {
-                Some(Self::ProjectsJson)
-            }
-            Some("auto-project") => Some(Self::AutoProject),
-            Some("reload-projects") => Some(Self::ReloadProjects),
-            _ => None,
+    fn picker_alias(argv0: String, mut args: impl Iterator<Item = String>) -> Self {
+        let mode = args.next().unwrap_or_else(|| "--all".to_string());
+        match mode.as_str() {
+            "--render-preview" => Self::PickerPreview(preview_args(args)),
+            "--session-manager" => Self::PickerCommand {
+                command_id: "session-manager".to_string(),
+            },
+            _ => Self::PickerRun {
+                mode,
+                preview_program: argv0,
+            },
         }
     }
 
     fn execute(self) -> Result<u8, String> {
-        let runtime = outbound::Runtime::from_env();
+        let runtime = Runtime::from_env();
 
         match self {
-            Self::Toggle => feature::toggle::run(&runtime),
-            Self::ContextToggleRun => feature::context_toggle::run(&runtime),
-            Self::Navigate { target_json } => feature::navigate::run(&runtime, &target_json),
-            Self::RecordCurrent { reason } => feature::record_current::run(&runtime, &reason),
-            Self::Repo => feature::repo::run(&runtime),
-            Self::RepoTo { repo } => feature::repo::run_to(&runtime, &repo),
-            Self::ProjectsJson => print_output(feature::repo::projects_json(&runtime)),
-            Self::AutoProject => feature::repo::auto_project(&runtime),
-            Self::ReloadProjects => feature::repo::reload_projects(&runtime),
-            Self::Diagnose => print_output(feature::diagnose::run(&runtime)),
+            Self::Toggle => navigation::toggle(&runtime),
+            Self::ContextToggleRun => Ok(helper::toggle_context(&runtime)),
+            Self::Navigate { target_json } => Ok(navigation::navigate(&runtime, &target_json)),
+            Self::RecordCurrent { reason } => {
+                navigation::record_current(&runtime, &reason);
+                Ok(0)
+            }
+            Self::Repo => project::run(&runtime),
+            Self::RepoTo { repo } => project::run_to(&runtime, &repo),
+            Self::ProjectsJson => print_output(project::projects_json(&runtime)),
+            Self::AutoProject => project::auto_project(&runtime),
+            Self::ReloadProjects => project::reload_projects(&runtime),
+            Self::Diagnose => print_output(diagnose::run(&runtime)),
             Self::AgentNotify {
                 action,
                 notification,
             } => runtime.agent_notify(&action, notification.as_deref()),
-            Self::PickerCandidates { mode } => {
-                print_output(feature::picker::candidates(&runtime, &mode))
-            }
+            Self::PickerCandidates { mode } => print_output(picker::candidates(&runtime, &mode)),
             Self::PickerTarget { selection } => {
-                let output = feature::picker::target_from_selection(&selection)?;
+                let output = picker::target_from_selection(&selection)?;
                 println!("{output}");
                 Ok(0)
             }
-            Self::PickerCommand { command_id } => {
-                feature::picker::run_command(&runtime, &command_id)
-            }
-            Self::PickerPreview(args) => picker_preview(&runtime, args),
+            Self::PickerCommand { command_id } => picker::run_command(&runtime, &command_id),
+            Self::PickerPreview(args) => print_output(Ok(picker::preview(&runtime, &args))),
             Self::PickerRun {
                 mode,
                 preview_program,
-            } => feature::picker::run(&runtime, &mode, &preview_program),
-            Self::HelperFocusUnderlying => feature::helper::focus_underlying(&runtime),
-            Self::HelperClose { session, pane_id } => {
-                feature::helper::close(&runtime, &session, &pane_id)
-            }
+            } => picker::run(&runtime, &mode, &preview_program),
+            Self::HelperFocusUnderlying => helper::focus_underlying(&runtime),
+            Self::HelperClose { session, pane_id } => helper::close(&runtime, &session, &pane_id),
             Self::PluginSwitch(args) => plugin_switch(&runtime, args),
             Self::SidecarPlan(args) => sidecar_plan(args),
             Self::SidecarPrepare(args) => sidecar_prepare(&runtime, args),
@@ -221,11 +205,11 @@ impl CliCommand {
                 session,
                 previous_count,
             } => {
-                let exit = feature::sidecar::wait_attached(
+                let exit = sidecar::wait_attached(
                     &runtime,
                     &session,
                     previous_count,
-                    feature::sidecar::WaitPolicy::from_env(),
+                    sidecar::WaitPolicy::from_env(),
                 )?;
                 print_exit(exit)
             }
@@ -245,97 +229,52 @@ impl SwitchArgs {
     }
 }
 
-impl ScriptAlias {
-    fn parse(raw_args: &[String]) -> Option<Self> {
-        let argv0 = raw_args.first()?;
-        let name = Path::new(argv0).file_name()?.to_str()?;
-
-        match name {
-            "zellij-nav" => None,
-            "zellij-pane-picker" => Some(Self::PanePicker),
-            "zellij-context-toggle" => Some(Self::ContextToggle),
-            "zellij-nav-diagnose-context" => Some(Self::DiagnoseContext),
-            "zellij-nav-plugin-switch" => Some(Self::PluginSwitch),
-            "zellij-nav-sidecar" => Some(Self::Sidecar),
-            _ => None,
-        }
-    }
-
-    fn execute(self, raw_args: &[String]) -> Result<u8, String> {
-        let argv0 = raw_args.first().map(String::as_str).unwrap_or("zellij-nav");
-        let args = raw_args.iter().skip(1).cloned().collect::<Vec<_>>();
-        let runtime = outbound::Runtime::from_env();
-
-        match self {
-            Self::PanePicker => picker_alias(&runtime, argv0, &args),
-            Self::ContextToggle => feature::context_toggle::run(&runtime),
-            Self::DiagnoseContext => print_output(feature::diagnose::run(&runtime)),
-            Self::PluginSwitch => plugin_switch(&runtime, SwitchArgs::from_args(args.into_iter())),
-            Self::Sidecar => sidecar_launch(&runtime, SwitchArgs::from_args(args.into_iter())),
-        }
+fn preview_args(mut args: impl Iterator<Item = String>) -> PreviewArgs {
+    PreviewArgs {
+        kind: args.next().unwrap_or_default(),
+        session: args.next().unwrap_or_default(),
+        tab_id: args.next().unwrap_or_default(),
+        pane_id: args.next().unwrap_or_default(),
+        command_id: args.next().unwrap_or_default(),
+        label: args.next().unwrap_or_default(),
     }
 }
 
-fn picker_alias(runtime: &outbound::Runtime, argv0: &str, args: &[String]) -> Result<u8, String> {
-    let mode = args.first().map(String::as_str).unwrap_or("--all");
-    if mode == "--render-preview" {
-        print!(
-            "{}",
-            feature::picker::preview(
-                runtime,
-                args.get(1).map(String::as_str).unwrap_or_default(),
-                args.get(2).map(String::as_str).unwrap_or_default(),
-                args.get(3).map(String::as_str).unwrap_or_default(),
-                args.get(4).map(String::as_str).unwrap_or_default(),
-                args.get(5).map(String::as_str).unwrap_or_default(),
-                args.get(6).map(String::as_str).unwrap_or_default(),
-            )
-        );
-        return Ok(0);
-    }
-
-    if mode == "--session-manager" {
-        return feature::picker::run_command(runtime, "session-manager");
-    }
-
-    feature::picker::run(runtime, mode, argv0)
-}
-
-fn plugin_switch(runtime: &outbound::Runtime, args: SwitchArgs) -> Result<u8, String> {
+fn plugin_switch(runtime: &Runtime, args: SwitchArgs) -> Result<u8, String> {
     let target = args.plugin_target();
     let exit = match target {
-        Ok(target) => feature::plugin_switch::run(runtime, target),
-        Err(exit) => Ok(exit),
-    }?;
+        Ok(target) => plugin_switch::run(runtime, target),
+        Err(exit) => exit,
+    };
     print_exit(exit)
 }
 
 fn sidecar_plan(args: SwitchArgs) -> Result<u8, String> {
     let target = args.sidecar_target();
     let exit = match target {
-        Ok(target) => feature::sidecar::run(target),
+        Ok(target) => sidecar::plan(target),
         Err(exit) => exit,
     };
     print_exit(exit)
 }
 
-fn sidecar_prepare(runtime: &outbound::Runtime, args: SwitchArgs) -> Result<u8, String> {
+fn sidecar_prepare(runtime: &Runtime, args: SwitchArgs) -> Result<u8, String> {
     let target = args.sidecar_target();
     let exit = match target {
-        Ok(target) => feature::sidecar::prepare(runtime, target),
+        Ok(target) => sidecar::prepare(runtime, &target),
         Err(exit) => Ok(exit),
     }?;
     print_exit(exit)
 }
 
-fn sidecar_launch(runtime: &outbound::Runtime, args: SwitchArgs) -> Result<u8, String> {
+fn sidecar_launch(runtime: &Runtime, args: SwitchArgs) -> Result<u8, String> {
     let target = args.sidecar_target();
     let exit = match target {
-        Ok(target) => feature::sidecar::launch(
+        Ok(target) => sidecar::launch(
             runtime,
             target,
-            feature::sidecar::WaitPolicy::from_env(),
-            feature::sidecar::StatusPolicy::from_env(),
+            sidecar::WaitPolicy::from_env(),
+            sidecar::StatusPolicy::from_env(),
         ),
         Err(exit) => Err(exit),
     };
@@ -345,16 +284,12 @@ fn sidecar_launch(runtime: &outbound::Runtime, args: SwitchArgs) -> Result<u8, S
 }
 
 impl SwitchArgs {
-    fn plugin_target(
-        self,
-    ) -> Result<feature::plugin_switch::SwitchTarget, feature::plugin_switch::SwitchExit> {
-        feature::plugin_switch::target_from_args(self.session, self.kind, self.tab_id, self.pane_id)
+    fn plugin_target(self) -> Result<plugin_switch::SwitchTarget, CommandOutput> {
+        plugin_switch::target_from_args(self.session, self.kind, self.tab_id, self.pane_id)
     }
 
-    fn sidecar_target(
-        self,
-    ) -> Result<feature::sidecar::SidecarTarget, feature::sidecar::SidecarExit> {
-        feature::sidecar::target_from_args(self.session, self.kind, self.tab_id, self.pane_id)
+    fn sidecar_target(self) -> Result<sidecar::SidecarTarget, CommandOutput> {
+        sidecar::target_from_args(self.session, self.kind, self.tab_id, self.pane_id)
     }
 }
 
@@ -364,53 +299,10 @@ fn print_output(result: Result<String, String>) -> Result<u8, String> {
     Ok(0)
 }
 
-fn picker_preview(runtime: &outbound::Runtime, args: PickerPreviewArgs) -> Result<u8, String> {
-    print!(
-        "{}",
-        feature::picker::preview(
-            runtime,
-            &args.kind,
-            &args.session,
-            &args.tab_id,
-            &args.pane_id,
-            &args.command_id,
-            &args.label,
-        )
-    );
-    Ok(0)
-}
-
-fn print_exit(exit: impl Into<ProcessExit>) -> Result<u8, String> {
-    let exit = exit.into();
+fn print_exit(exit: CommandOutput) -> Result<u8, String> {
     print!("{}", exit.stdout);
     eprint!("{}", exit.stderr);
     Ok(exit.code)
-}
-
-struct ProcessExit {
-    code: u8,
-    stdout: String,
-    stderr: String,
-}
-
-impl From<feature::plugin_switch::SwitchExit> for ProcessExit {
-    fn from(exit: feature::plugin_switch::SwitchExit) -> Self {
-        Self {
-            code: exit.code,
-            stdout: exit.stdout,
-            stderr: exit.stderr,
-        }
-    }
-}
-
-impl From<feature::sidecar::SidecarExit> for ProcessExit {
-    fn from(exit: feature::sidecar::SidecarExit) -> Self {
-        Self {
-            code: exit.code,
-            stdout: exit.stdout,
-            stderr: exit.stderr,
-        }
-    }
 }
 
 fn exit(result: Result<u8, String>) -> ExitCode {

@@ -50,11 +50,13 @@
     };
   };
 in {
-  home.packages = [
-    packages.zellij
-    packages.nav
-    packages.zestty
-  ];
+  home.packages =
+    [
+      packages.zellij
+      packages.nav
+      packages.zestty
+    ]
+    ++ lib.optional (!isDarwin) pkgs.libnotify;
 
   home.activation.zellijNavPluginPermissions = lib.hm.dag.entryAfter ["linkGeneration"] ''
     run ${lib.getExe setupPluginPermissions} ${lib.escapeShellArgs [

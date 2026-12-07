@@ -2,4 +2,4 @@
 set -euo pipefail
 
 # Git은 pre-commit을 작업 트리 루트에서 실행한다.
-exec just lint _test-guard test-hooks
+exec just lint test

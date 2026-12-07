@@ -1,0 +1,1233 @@
+diff --git a/src/commands.rs b/src/commands.rs
+index c840089..591b59c 100644
+--- a/src/commands.rs
++++ b/src/commands.rs
+@@ -526,6 +526,24 @@ pub(crate) fn send_action_to_session(
+     requested_session_name: Option<String>,
+     config: Option<Config>,
+ ) {
++    if let zellij_utils::cli::CliAction::SwitchWeztermClient { tty, session, instance } = &cli_action
++    {
++        #[cfg(target_os = "macos")]
++        let result = zellij_client::wezterm_client::switch(tty, session, instance);
++        #[cfg(not(target_os = "macos"))]
++        let result = Err::<(), _>(format!(
++            "WezTerm client switching for {session:?} on {tty:?} requires macOS"
++        ));
++        #[cfg(not(target_os = "macos"))]
++        let _ = instance;
++        match result {
++            Ok(()) => std::process::exit(0),
++            Err(error) => {
++                eprintln!("{error}");
++                std::process::exit(1);
++            },
++        }
++    }
+     if matches!(cli_action, zellij_utils::cli::CliAction::ToggleTrayIcon) {
+         match toggle_tray_icon_at(&zellij_utils::consts::app_control_socket()) {
+             Ok(()) => std::process::exit(0),
+@@ -535,6 +553,14 @@ pub(crate) fn send_action_to_session(
+             },
+         }
+     }
++    #[cfg(unix)]
++    if std::env::var_os("ZELLIJ_NAV_PICKER_EXACT").is_some() {
++        if let Some(session) = requested_session_name.as_deref().filter(|name| zellij_utils::nav_query::exact_session(name).is_some()) {
++            attach_with_cli_client(cli_action, session, config);
++        }
++        eprintln!("The requested Zellij session is unavailable.");
++        process::exit(1);
++    }
+     match get_active_session() {
+         ActiveSession::None => {
+             eprintln!("There is no active session!");
+@@ -585,6 +611,16 @@ pub(crate) fn subscribe_to_session(
+     requested_session_name: Option<String>,
+     _config: Option<Config>,
+ ) {
++    #[cfg(unix)]
++    if std::env::var_os("ZELLIJ_NAV_PICKER_EXACT").is_some() {
++        if let Some(session) = requested_session_name.as_deref().filter(|name| zellij_utils::nav_query::exact_session(name).is_some()) {
++            let os_input = get_os_input(zellij_client::os_input_output::get_cli_client_os_input);
++            zellij_client::cli_client::start_subscribe_client(Box::new(os_input), session, subscribe_cli);
++            return;
++        }
++        eprintln!("The requested Zellij session is unavailable.");
++        process::exit(1);
++    }
+     let session_name = match get_active_session() {
+         ActiveSession::None => {
+             eprintln!("There is no active session!");
+@@ -745,11 +781,22 @@ pub(crate) fn start_client(opts: CliArgs) {
+                 &mut config_options_without_layout,
+                 &opts,
+             );
++            let reconnect_exactly = reconnect_to_session
++                .switch_context
++                .as_ref()
++                .is_some_and(|context| context.local_attach.is_some());
+             if reconnect_to_session.name.is_some() {
+                 opts.command = Some(Command::Sessions(Sessions::Attach {
+                     args: AttachArgs {
+-                        session_name: reconnect_to_session.name.clone(),
+-                        create: true,
++                        session_name: reconnect_to_session
++                            .name
++                            .clone()
++                            .filter(|_| !reconnect_exactly),
++                        exact_session: reconnect_to_session
++                            .name
++                            .clone()
++                            .filter(|_| reconnect_exactly),
++                        create: !reconnect_exactly,
+                         ..AttachArgs::default()
+                     },
+                     create_background: false,
+@@ -824,18 +871,30 @@ pub(crate) fn start_client(opts: CliArgs) {
+                 let Resolved {
+                     mut client,
+                     config_options,
+-                } = match session_resolution::resolve_attach(
+-                    &args,
+-                    config_options,
+-                    should_create_detached,
+-                    new_session_cwd.clone(),
++                } = if let (Some(name), true) = (
++                    args.exact_session.as_ref(),
++                    switch_context
++                        .as_ref()
++                        .is_some_and(|context| context.local_attach.is_some()),
+                 ) {
+-                    Ok(resolved) => resolved,
+-                    Err(failure) => failure.report_and_exit(),
++                    // The client opens and verifies this exact socket before sending AttachClient.
++                    Resolved {
++                        client: ClientInfo::Attach(name.clone(), config_options.clone()),
++                        config_options,
++                    }
++                } else {
++                    match session_resolution::resolve_attach(
++                        &args, config_options, should_create_detached, new_session_cwd.clone(),
++                    ) {
++                        Ok(resolved) => resolved,
++                        Err(failure) => failure.report_and_exit(),
++                    }
+                 };
+
+-                if let Err(failure) = session_resolution::refuse_self_attach(&client) {
+-                    panic!("{}", failure.message);
++                if !is_a_reconnect {
++                    if let Err(failure) = session_resolution::refuse_self_attach(&client) {
++                        panic!("{}", failure.message);
++                    }
+                 }
+
+                 if let Some(layout_info) = layout_info {
+diff --git a/src/lib.rs b/src/lib.rs
+index f22c84a..1b540d5 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -308,6 +308,28 @@ fn main() {
+         reverse,
+     })) = opts.command
+     {
++        #[cfg(unix)]
++        if no_formatting && !short && !reverse {
++            if let Ok(name) = std::env::var("ZELLIJ_NAV_SESSION_INSTANCE") {
++                if let Some(instance) = zellij_utils::nav_query::session_instance(&name) {
++                    println!("\"{instance}\"");
++                    return;
++                }
++                std::process::exit(1);
++            }
++            if let Ok(mode) = std::env::var("ZELLIJ_NAV_PICKER_QUERY") {
++                if matches!(mode.as_str(), "sessions" | "tabs" | "panes" | "agents" | "all") {
++                    match zellij_utils::nav_query::batch(&mode) {
++                        Ok(result) => println!("{result}"),
++                        Err(error) => {
++                            eprintln!("Could not query Zellij picker endpoints: {error}");
++                            std::process::exit(1);
++                        },
++                    }
++                    return;
++                }
++            }
++        }
+         commands::list_sessions(no_formatting, short, reverse);
+     } else if let Some(Command::Sessions(Sessions::ListAliases)) = opts.command {
+         commands::list_aliases(opts);
+diff --git a/zellij-client/Cargo.toml b/zellij-client/Cargo.toml
+index 7ba3a40..a9926af 100644
+--- a/zellij-client/Cargo.toml
++++ b/zellij-client/Cargo.toml
+@@ -51,7 +51,7 @@ signal-hook = { workspace = true }
+
+ [target.'cfg(unix)'.dependencies]
+ daemonize = { workspace = true }
+-nix = { workspace = true, features = ["fs", "term"] }
++nix = { workspace = true, features = ["fs", "term", "user"] }
+
+ [target.'cfg(windows)'.dependencies]
+ crossterm = { workspace = true }
+diff --git a/zellij-client/src/cli_client.rs b/zellij-client/src/cli_client.rs
+index fd80b31..a093eaa 100644
+--- a/zellij-client/src/cli_client.rs
++++ b/zellij-client/src/cli_client.rs
+@@ -17,6 +17,22 @@ use zellij_utils::{
+     prompt::{self, ChoiceItem, PromptElement},
+ };
+
++fn connect_cli_endpoint(os_input: &dyn ClientOsApi, path: &std::path::Path) -> io::Result<()> {
++    #[cfg(unix)]
++    if let Ok(expected) = std::env::var("ZELLIJ_NAV_PREVIEW_INSTANCE") {
++        let check = || {
++            if zellij_utils::nav_query::socket_instance(path).as_deref() != Some(expected.as_str()) {
++                return Err(io::Error::other("The selected session was replaced. Refresh the picker."));
++            }
++            Ok(())
++        };
++        check()?;
++        os_input.connect_to_server(path)?;
++        return check();
++    }
++    os_input.connect_to_server(path)
++}
++
+ pub fn start_cli_client(
+     mut os_input: Box<dyn ClientOsApi>,
+     session_name: &str,
+@@ -30,7 +46,7 @@ pub fn start_cli_client(
+             .unwrap_or_else(|| sock_dir.join(session_name))
+     };
+     crate::check_ipc_pipe_length(&zellij_ipc_pipe);
+-    if let Err(e) = os_input.connect_to_server(&*zellij_ipc_pipe) {
++    if let Err(e) = connect_cli_endpoint(os_input.as_ref(), &zellij_ipc_pipe) {
+         eprintln!("{}", crate::connect_error_message(e));
+         process::exit(1);
+     }
+@@ -819,7 +835,7 @@ pub fn start_subscribe_client(
+             .unwrap_or_else(|| sock_dir.join(session_name))
+     };
+     crate::check_ipc_pipe_length(&zellij_ipc_pipe);
+-    if let Err(e) = os_input.connect_to_server(&*zellij_ipc_pipe) {
++    if let Err(e) = connect_cli_endpoint(os_input.as_ref(), &zellij_ipc_pipe) {
+         eprintln!("{}", crate::connect_error_message(e));
+         process::exit(1);
+     }
+diff --git a/zellij-client/src/lib.rs b/zellij-client/src/lib.rs
+index 06bdb16..e196cb3 100644
+--- a/zellij-client/src/lib.rs
++++ b/zellij-client/src/lib.rs
+@@ -17,6 +17,8 @@ mod nested_reannounce;
+ pub mod remote_attach;
+ mod server_launch;
+ pub mod session_resolution;
++#[cfg(target_os = "macos")]
++pub mod wezterm_client;
+ mod stdin_ansi_parser;
+ mod stdin_handler;
+ #[cfg(windows)]
+@@ -216,6 +218,8 @@ pub(crate) enum ClientInstruction {
+     Log(Vec<String>),
+     LogError(Vec<String>),
+     SwitchSession(ConnectToSession),
++    #[cfg(target_os = "macos")]
++    WezTermSwitch(wezterm_client::SwitchRequest),
+     SetSynchronizedOutput(Option<SyncOutput>),
+     UnblockCliPipeInput(()), // String -> pipe name
+     CliPipeOutput((), ()),   // String -> pipe name, String -> output
+@@ -303,6 +307,8 @@ impl From<&ClientInstruction> for ClientContext {
+             ClientInstruction::Log(_) => ClientContext::Log,
+             ClientInstruction::LogError(_) => ClientContext::LogError,
+             ClientInstruction::SwitchSession(..) => ClientContext::SwitchSession,
++            #[cfg(target_os = "macos")]
++            ClientInstruction::WezTermSwitch(..) => ClientContext::SwitchSession,
+             ClientInstruction::SetSynchronizedOutput(..) => ClientContext::SetSynchronisedOutput,
+             ClientInstruction::UnblockCliPipeInput(..) => ClientContext::UnblockCliPipeInput,
+             ClientInstruction::CliPipeOutput(..) => ClientContext::CliPipeOutput,
+@@ -1271,6 +1277,12 @@ pub fn start_client(
+         include_kitty_exit: !explicitly_disable_kitty_keyboard_protocol,
+     };
+
++    #[cfg(target_os = "macos")]
++    let exact_attach = switch_context
++        .as_ref()
++        .and_then(|context| context.local_attach.clone());
++    #[cfg(target_os = "macos")]
++    let fallback = switch_context.as_ref().and_then(|context| context.from_session.clone());
+     let Handshake {
+         message: first_msg,
+         starts_server,
+@@ -1305,7 +1317,32 @@ pub fn start_client(
+         }
+     }
+
+-    if let Err(e) = os_input.connect_to_server(&*ipc_pipe) {
++    #[cfg(target_os = "macos")]
++    let connect = if let Some(exact) = &exact_attach {
++        os_input.connect_to_session_instance(&ipc_pipe, &exact.instance)
++    } else {
++        os_input.connect_to_server(&ipc_pipe)
++    };
++    #[cfg(not(target_os = "macos"))]
++    let connect = os_input.connect_to_server(&ipc_pipe);
++    if let Err(e) = connect {
++        #[cfg(target_os = "macos")]
++        if let Some((name, instance)) =
++            fallback.zip(exact_attach.and_then(|exact| exact.origin_instance))
++        {
++            log::warn!("Notification target unavailable, returning to {name:?}: {e}");
++            return Some(ConnectToSession {
++                name: Some(name),
++                switch_context: Some(zellij_utils::session_history::SwitchContext {
++                    local_attach: Some(zellij_utils::session_history::LocalAttach {
++                        instance,
++                        origin_instance: None,
++                    }),
++                    ..Default::default()
++                }),
++                ..Default::default()
++            });
++        }
+         exit_after_startup_error(Some(terminal_teardown), connect_error_message(e));
+     }
+     os_input.send_to_server(first_msg);
+@@ -1342,6 +1379,20 @@ pub fn start_client(
+     let (send_client_instructions, receive_client_instructions): ChannelWithContext<
+         ClientInstruction,
+     > = channels::bounded(50);
++    #[cfg(target_os = "macos")]
++    let _wezterm_listener = std::env::var_os("WEZTERM_PANE").and_then(|_| {
++        match wezterm_client::Listener::start(send_client_instructions.clone()) {
++            Ok(listener) => Some(listener),
++            Err(error) => {
++                log::debug!("Could not register WezTerm client switch: {error}");
++                None
++            },
++        }
++    });
++    #[cfg(target_os = "macos")]
++    let mut wezterm_switch = None::<(String, String)>;
++    #[cfg(target_os = "macos")]
++    let wezterm_instance = zellij_utils::nav_query::socket_instance(&ipc_pipe);
+     let send_client_instructions = SenderWithContext::new(send_client_instructions);
+
+     let (send_input_instructions, receive_input_instructions): ChannelWithContext<
+@@ -1604,7 +1655,51 @@ pub fn start_client(
+                     log::error!("{line}");
+                 }
+             },
+-            ClientInstruction::SwitchSession(connect_to_session) => {
++            #[cfg(target_os = "macos")]
++            ClientInstruction::WezTermSwitch(request) => {
++                let wezterm_client::SwitchRequest { name, instance, deadline, reply } = request;
++                if std::time::Instant::now() >= deadline
++                    || wezterm_switch.is_some()
++                    || wezterm_instance.is_none()
++                {
++                    let _ = reply.send(2);
++                } else if zellij_utils::nav_query::session_instance(&name).as_deref()
++                    != Some(instance.as_str())
++                {
++                    let _ = reply.send(1);
++                } else if wezterm_instance.as_deref() == Some(instance.as_str()) {
++                    let _ = reply.send(0);
++                } else if std::time::Instant::now() < deadline && reply.send(0).is_ok() {
++                    // The local reply acknowledges dispatch. The reconnect validates the
++                    // requested socket again before sending the attachment handshake.
++                    os_input.send_to_server(ClientToServerMsg::Action {
++                        action: zellij_utils::input::actions::Action::SwitchSession {
++                            name: name.clone(),
++                            tab_position: None,
++                            pane_id: None,
++                            layout: None,
++                            cwd: None,
++                            close_current: false,
++                        },
++                        terminal_id: None,
++                        client_id: None,
++                        is_cli_client: false,
++                    });
++                    wezterm_switch = Some((name, instance));
++                }
++            },
++            #[allow(unused_mut)]
++            ClientInstruction::SwitchSession(mut connect_to_session) => {
++                #[cfg(target_os = "macos")]
++                if let Some((name, instance)) = wezterm_switch.take() {
++                    if connect_to_session.name.as_ref() == Some(&name) {
++                        connect_to_session.switch_context.get_or_insert_with(Default::default)
++                            .local_attach = Some(zellij_utils::session_history::LocalAttach {
++                                instance,
++                                origin_instance: wezterm_instance.clone(),
++                            });
++                    }
++                }
+                 reconnect_to_session = Some(connect_to_session);
+                 os_input.send_to_server(ClientToServerMsg::ClientExited);
+                 break;
+diff --git a/zellij-client/src/os_input_output.rs b/zellij-client/src/os_input_output.rs
+index 8ebd13a..5c64ecf 100644
+--- a/zellij-client/src/os_input_output.rs
++++ b/zellij-client/src/os_input_output.rs
+@@ -181,6 +181,10 @@ pub trait ClientOsApi: Send + Sync + std::fmt::Debug {
+     /// Establish a connection with the server socket, waiting for the server to start listening.
+     /// Fails only when the server refuses this client.
+     fn connect_to_server(&self, path: &Path) -> std::io::Result<()>;
++    #[cfg(target_os = "macos")]
++    fn connect_to_session_instance(&self, _path: &Path, _instance: &str) -> io::Result<()> {
++        Err(io::ErrorKind::Unsupported.into())
++    }
+     fn spawn_server(&self, socket_path: &Path, debug: bool) -> Result<(), std::io::Error> {
+         crate::spawn_server(socket_path, debug)
+     }
+@@ -351,6 +355,17 @@ impl ClientOsApi for ClientOsInputOutput {
+         *self.receive_instructions_from_server.lock().unwrap() = Some(receiver);
+         Ok(())
+     }
++    #[cfg(target_os = "macos")]
++    fn connect_to_session_instance(&self, path: &Path, instance: &str) -> io::Result<()> {
++        let stream = zellij_utils::nav_query::connect_instance(
++            path, instance, time::Duration::from_millis(250),
++        )?;
++        let sender = IpcSenderWithContext::new(stream);
++        let receiver = sender.get_receiver();
++        *self.send_instructions_to_server.lock().unwrap() = Some(sender);
++        *self.receive_instructions_from_server.lock().unwrap() = Some(receiver);
++        Ok(())
++    }
+     fn load_palette(&self) -> Palette {
+         // this was removed because termbg doesn't release stdin in certain scenarios (we know of
+         // windows terminal and FreeBSD): https://github.com/zellij-org/zellij/issues/538
+diff --git a/zellij-client/src/session_resolution.rs b/zellij-client/src/session_resolution.rs
+index 81ce817..73d91d6 100644
+--- a/zellij-client/src/session_resolution.rs
++++ b/zellij-client/src/session_resolution.rs
+@@ -240,6 +240,18 @@ pub fn resolve_attach(
+         Some(SessionCommand::Options(o)) => config_options.merge_from_cli(o.to_owned().into()),
+         None => config_options,
+     };
++    if let Some(name) = args.exact_session.as_ref() {
++        if create_detached || !zellij_utils::sessions::exact_session_running(name) {
++            return Err(ResolutionFailure::to_stderr(
++                format!("No running Zellij session named {:?}", name),
++                1,
++            ));
++        }
++        return Ok(Resolved {
++            client: ClientInfo::Attach(name.clone(), config_options.clone()),
++            config_options,
++        });
++    }
+     let create = args.create || create_detached;
+     let session_name = args.session_name.clone();
+
+diff --git a/zellij-client/src/wezterm_client.rs b/zellij-client/src/wezterm_client.rs
+new file mode 100644
+index 0000000..dd34435
+--- /dev/null
++++ b/zellij-client/src/wezterm_client.rs
+@@ -0,0 +1,184 @@
++// Local control for the foreground Zellij client on a WezTerm terminal.
++use crate::ClientInstruction;
++use nix::unistd::{getpgrp, tcgetpgrp, ttyname};
++use std::fs::{self, File, OpenOptions};
++use std::io::{self, Read, Write};
++use std::net::Shutdown;
++use std::os::unix::{
++    fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
++    net::{UnixListener, UnixStream},
++};
++use std::path::{Path, PathBuf};
++use std::sync::{
++    atomic::{AtomicBool, Ordering},
++    mpsc, Arc,
++};
++use std::thread::{self, JoinHandle};
++use std::time::{Duration, Instant};
++use zellij_utils::{
++    consts::ZELLIJ_SOCK_DIR,
++    errors::ErrorContext,
++    nav_query::session_instance,
++    sessions::validate_session_name,
++};
++
++const REQUEST_TIMEOUT: Duration = Duration::from_millis(800);
++const RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
++
++fn socket_path(tty: &Path) -> io::Result<PathBuf> {
++    let terminal = tty
++        .strip_prefix("/dev")
++        .ok()
++        .and_then(|path| path.to_str())
++        .filter(|name| {
++            name.starts_with("ttys")
++                && name.len() > 4
++                && name[4..].bytes().all(|byte| byte.is_ascii_digit())
++        })
++        .ok_or_else(|| io::Error::other("Expected the local WezTerm terminal device"))?;
++    Ok(ZELLIJ_SOCK_DIR.join(".w").join(terminal))
++}
++
++pub fn switch(tty: &Path, session: &str, instance: &str) -> io::Result<()> {
++    validate_session_name(session).map_err(io::Error::other)?;
++    if session_instance(session).as_deref() != Some(instance) {
++        return Err(io::Error::other("The notification's Zellij session is no longer running."));
++    }
++    let mut stream = UnixStream::connect(socket_path(tty)?).map_err(|error| {
++        io::Error::other(format!(
++            "No managed Zellij client on that WezTerm terminal: {error}"
++        ))
++    })?;
++    stream.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
++    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
++    stream.write_all(format!("{session}\n{instance}").as_bytes())?;
++    stream.shutdown(Shutdown::Write)?;
++    let mut response = [0];
++    stream.read_exact(&mut response)?;
++    match response[0] {
++        0 => Ok(()),
++        1 => Err(io::Error::other(
++            "The notification's Zellij session is no longer running.",
++        )),
++        _ => Err(io::Error::other(
++            "Zellij did not accept the notification switch.",
++        )),
++    }
++}
++
++#[derive(Debug, Clone)]
++pub(crate) struct SwitchRequest {
++    pub name: String,
++    pub instance: String,
++    pub deadline: Instant,
++    pub reply: mpsc::Sender<u8>,
++}
++
++pub(crate) struct Listener {
++    path: PathBuf,
++    stop: Arc<AtomicBool>,
++    worker: Option<JoinHandle<()>>,
++    _lock: File,
++}
++
++impl Listener {
++    pub(crate) fn start(
++        instructions: zellij_utils::channels::Sender<(ClientInstruction, ErrorContext)>,
++    ) -> io::Result<Self> {
++        let path = socket_path(&ttyname(io::stdin())?)?;
++        let dir = path.parent().unwrap();
++        match fs::DirBuilder::new().mode(0o700).create(dir) {
++            Ok(()) => {}
++            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
++            Err(error) => return Err(error),
++        }
++        let metadata = fs::symlink_metadata(dir)?;
++        if !metadata.is_dir()
++            || metadata.uid() != nix::unistd::geteuid().as_raw()
++            || metadata.mode() & 0o077 != 0
++        {
++            return Err(io::Error::other("Unsafe Zellij client socket directory"));
++        }
++
++        let lock = OpenOptions::new()
++            .write(true)
++            .create(true)
++            .truncate(false)
++            .mode(0o600)
++            .open(path.with_extension("lock"))?;
++        lock.try_lock()?;
++        match fs::remove_file(&path) {
++            Ok(()) => {}
++            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
++            Err(error) => return Err(error),
++        }
++
++        let listener = UnixListener::bind(&path)?;
++        let stop = Arc::new(AtomicBool::new(false));
++        let mut control = Self {
++            path,
++            stop: stop.clone(),
++            worker: None,
++            _lock: lock,
++        };
++        control.worker = Some(thread::Builder::new().name("wezterm-client".into()).spawn(
++            move || {
++                while let Ok((mut stream, _)) = listener.accept() {
++                    if stop.load(Ordering::Acquire) {
++                        break;
++                    }
++                    let response = switch_request(&stream, &instructions).unwrap_or(2);
++                    let _ = stream.write_all(&[response]);
++                }
++            },
++        )?);
++        Ok(control)
++    }
++}
++
++fn switch_request(
++    stream: &UnixStream,
++    instructions: &zellij_utils::channels::Sender<(ClientInstruction, ErrorContext)>,
++) -> io::Result<u8> {
++    if tcgetpgrp(io::stdin())? != getpgrp() {
++        return Ok(2);
++    }
++    stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
++    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
++    let mut message = String::new();
++    stream.take(1121).read_to_string(&mut message)?;
++    let Some((name, instance)) = message.split_once('\n') else {
++        return Ok(2);
++    };
++    if message.len() > 1120 || name.len() > 1024 || name.chars().any(char::is_control) {
++        return Ok(2);
++    }
++    if session_instance(name).as_deref() != Some(instance) {
++        return Ok(1);
++    }
++    let (reply, receive) = mpsc::channel();
++    let request = SwitchRequest {
++        name: name.to_owned(),
++        instance: instance.to_owned(),
++        deadline: Instant::now() + REQUEST_TIMEOUT,
++        reply,
++    };
++    instructions
++        .try_send((
++            ClientInstruction::WezTermSwitch(request),
++            zellij_utils::errors::get_current_ctx(),
++        ))
++        .map_err(|_| io::Error::other("Zellij client exited"))?;
++    receive.recv_timeout(REQUEST_TIMEOUT).map_err(io::Error::other)
++}
++
++impl Drop for Listener {
++    fn drop(&mut self) {
++        self.stop.store(true, Ordering::Release);
++        if let Some(worker) = self.worker.take() {
++            let _ = UnixStream::connect(&self.path);
++            let _ = worker.join();
++        }
++        let _ = fs::remove_file(&self.path);
++    }
++}
+diff --git a/zellij-server/src/attention/tracker.rs b/zellij-server/src/attention/tracker.rs
+index 1970044..fd5ba55 100644
+--- a/zellij-server/src/attention/tracker.rs
++++ b/zellij-server/src/attention/tracker.rs
+@@ -36,6 +36,7 @@ pub struct FrameMarker {
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum AttentionEvent {
+     StatusChanged(PaneId, PaneAttention),
++    NavRootReport(PaneId, Option<ProgramStatusRecord>, bool, bool),
+     PromptShown(PaneId),
+     CommandStarted(PaneId, Option<CommandText>),
+     CommandFinished(PaneId, CommandOutcome),
+@@ -693,7 +694,46 @@ impl AttentionTracker {
+
+     pub fn on_signals(&mut self, pane_id: PaneId, signals: Vec<PaneSignal>, now: u64) {
+         for signal in signals {
++            // Emit each root report before the presentation state is resolved for the batch.
++            let root_may_change = self.config.enabled()
++                && match &signal {
++                    PaneSignal::ProgramStatus(ProgramStatusMessage::Set(record)) => {
++                        record.is_root()
++                    }
++                    PaneSignal::ProgramStatus(ProgramStatusMessage::Clear { id: None })
++                    | PaneSignal::Reset
++                    | PaneSignal::PromptShown { .. } => true,
++                    _ => false,
++                };
++            let previous = root_may_change.then(|| {
++                self.panes
++                    .get(&pane_id)
++                    .and_then(|pane| pane.records.root())
++                    .cloned()
++            });
+             self.on_signal(pane_id, signal, now);
++            let (Some(previous), Some(track)) = (previous, self.panes.get(&pane_id)) else {
++                continue;
++            };
++            let next = track.records.root();
++            let changed = match (previous.as_ref(), next) {
++                (Some(previous), Some(next)) => {
++                    previous.state() != next.state()
++                        || previous.app != next.app
++                        || previous.title != next.title
++                },
++                (None, None) => false,
++                _ => true,
++            };
++            if !changed {
++                continue;
++            }
++            self.events.push(AttentionEvent::NavRootReport(
++                pane_id,
++                next.cloned(),
++                self.mute_scope(&pane_id, track).is_some(),
++                track.seen(now),
++            ));
+         }
+         self.resolve(pane_id, now);
+         self.arm_command_check(pane_id, now);
+diff --git a/zellij-server/src/background_jobs.rs b/zellij-server/src/background_jobs.rs
+index 4269c87..59b91d9 100644
+--- a/zellij-server/src/background_jobs.rs
++++ b/zellij-server/src/background_jobs.rs
+@@ -338,6 +338,10 @@ pub(crate) fn background_jobs_main(
+     live_sessions: crate::attention::peers::LiveSessions,
+ ) -> Result<()> {
+     let err_context = || "failed to write to pty".to_string();
++    #[cfg(target_os = "macos")]
++    let emitter_instance = zellij_utils::nav_query::socket_instance(
++        &zellij_utils::consts::ZELLIJ_SOCK_DIR.join(&session_id),
++    );
+     let mut running_jobs: HashMap<BackgroundJob, Instant> = HashMap::new();
+     let mut loading_plugins: HashMap<u32, Arc<AtomicBool>> = HashMap::new(); // u32 - plugin_id
+     let current_session_name = Arc::new(Mutex::new(String::default()));
+@@ -542,6 +546,20 @@ pub(crate) fn background_jobs_main(
+                 cwd,
+                 context,
+             ) => {
++                #[cfg(target_os = "macos")]
++                let env_variables = {
++                    let mut env = env_variables;
++                    if matches!(args.as_slice(), [action, event, ..] if action == "agent-notify" && event == "native")
++                    {
++                        // Keep the emitting server identity even if this command reaches the CLI
++                        // after another server has acquired the same display name.
++                        env.insert(
++                            "ZELLIJ_NAV_EMITTER_INSTANCE".to_owned(),
++                            emitter_instance.clone().unwrap_or_default(),
++                        );
++                    }
++                    env
++                };
+                 runtime.spawn({
+                     let senders = bus.senders.clone();
+                     async move {
+diff --git a/zellij-server/src/lib.rs b/zellij-server/src/lib.rs
+index d420318..1693c3d 100644
+--- a/zellij-server/src/lib.rs
++++ b/zellij-server/src/lib.rs
+@@ -6169,6 +6169,7 @@ fn history_move_switch(
+                     from_session: Some(own_session_name.to_owned()),
+                     startup_card: None,
+                     disconnect_others: false,
++                    local_attach: None,
+                 }),
+                 ..Default::default()
+             });
+diff --git a/zellij-server/src/plugins/wasm_bridge.rs b/zellij-server/src/plugins/wasm_bridge.rs
+index eb4bc07..bd8ea99 100644
+--- a/zellij-server/src/plugins/wasm_bridge.rs
++++ b/zellij-server/src/plugins/wasm_bridge.rs
+@@ -3251,7 +3251,10 @@ impl WasmBridge {
+         let context = shared_event_context(event, slot_id, client_id);
+         let (event, keybinds) = self.prepare_shared_event(instance_id, event, client_id);
+         let batch = batches.entry(instance_id).or_default();
+-        if batch
++        // Root state transitions are ordered. Identical completion reports can
++        // describe separate turns when an Idle report occurs between them.
++        let root_report = matches!(&event, Event::CustomMessage(name, _) if name == "zellij-nav-root-report-v1");
++        if !root_report && batch
+             .iter()
+             .any(|(existing, existing_context, existing_keybinds)| {
+                 existing_context == &context && existing == &event && existing_keybinds == &keybinds
+@@ -3526,6 +3529,9 @@ pub fn check_event_permission(
+         | Event::DesktopIntegration(..)
+         | Event::PluginSettingsEntries(..)
+         | Event::InputReceived => PermissionType::ReadApplicationState,
++        Event::CustomMessage(name, _) if name == "zellij-nav-root-report-v1" => {
++            PermissionType::ReadApplicationState
++        },
+         Event::SessionPreview(..) => PermissionType::ReadPaneContents,
+         Event::ConfigChangesDropped(..) | Event::ConfigFileChangedSinceRead => {
+             PermissionType::Reconfigure
+diff --git a/zellij-server/src/screen/attention.rs b/zellij-server/src/screen/attention.rs
+index 12318f5..2d4cba4 100644
+--- a/zellij-server/src/screen/attention.rs
++++ b/zellij-server/src/screen/attention.rs
+@@ -276,6 +276,20 @@ impl Screen {
+                     AttentionEvent::StatusChanged(pane_id, attention) => {
+                         Event::PaneAttentionChanged(pane_id, attention)
+                     },
++                    AttentionEvent::NavRootReport(pane_id, report, muted, seen) => {
++                        let payload = serde_json::json!([
++                            pane_id.to_string(),
++                            report.as_ref().and_then(|r| r.app.as_deref()),
++                            report.as_ref().map(|r| r.state().as_str()),
++                            report.as_ref().and_then(|r| r.title.as_deref()),
++                            muted,
++                            seen,
++                        ]);
++                        Event::CustomMessage(
++                            "zellij-nav-root-report-v1".to_owned(),
++                            payload.to_string(),
++                        )
++                    }
+                     AttentionEvent::PromptShown(pane_id) => Event::PromptShown(pane_id),
+                     AttentionEvent::CommandStarted(pane_id, command) => {
+                         Event::CommandStarted(pane_id, command)
+diff --git a/zellij-utils/src/cli.rs b/zellij-utils/src/cli.rs
+index f39c6d2..0f34262 100644
+--- a/zellij-utils/src/cli.rs
++++ b/zellij-utils/src/cli.rs
+@@ -517,6 +517,9 @@ pub fn prompt_element_help(element: &str, color: bool) -> String {
+
+ #[derive(Debug, Args, Default, Clone, Serialize, Deserialize)]
+ pub struct AttachArgs {
++    /// Attach to an exact, running session without creating or resurrecting it.
++    #[clap(long, value_name = "NAME", conflicts_with_all = ["session_name", "create", "index"])]
++    pub exact_session: Option<String>,
+     /// Name of the session to attach to.
+     #[clap(value_parser)]
+     pub session_name: Option<String>,
+@@ -2264,6 +2267,16 @@ tail -f /tmp/my-live-logfile | zellij action pipe --name logs --plugin https://e
+     DismissInfoPopups,
+     #[clap(about = "Open the right-click menu for the focused pane, at that pane's position")]
+     OpenContextMenu,
++    /// Switch the Zellij client on an existing local WezTerm terminal.
++    #[clap(hide = true)]
++    SwitchWeztermClient {
++        #[clap(long)]
++        tty: PathBuf,
++        #[clap(long)]
++        session: String,
++        #[clap(long)]
++        instance: String,
++    },
+     /// Switch to a different session
+     SwitchSession {
+         /// Name of the session to switch to
+diff --git a/zellij-utils/src/input/actions.rs b/zellij-utils/src/input/actions.rs
+index 27fce0c..ff6726e 100644
+--- a/zellij-utils/src/input/actions.rs
++++ b/zellij-utils/src/input/actions.rs
+@@ -2537,6 +2537,9 @@ impl Action {
+             CliAction::ToggleTheme => Ok(vec![Action::ToggleTheme]),
+             CliAction::DismissInfoPopups => Ok(vec![Action::DismissInfoPopups]),
+             CliAction::OpenContextMenu => Ok(vec![Action::OpenContextMenu]),
++            CliAction::SwitchWeztermClient { .. } => {
++                Err("WezTerm client switching must run on the local host".to_owned())
++            },
+             CliAction::SwitchSession {
+                 name,
+                 tab_position,
+diff --git a/zellij-utils/src/ipc.rs b/zellij-utils/src/ipc.rs
+index b2d6a20..8e140fb 100644
+--- a/zellij-utils/src/ipc.rs
++++ b/zellij-utils/src/ipc.rs
+@@ -567,6 +567,19 @@ where
+ // Protobuf wire format utilities
+ fn read_protobuf_message<T: Message + Default>(
+     reader: &mut impl Read,
++) -> std::result::Result<T, IpcReceiveError> {
++    read_protobuf_message_bounded(reader, usize::MAX)
++}
++
++#[cfg(unix)]
++pub(crate) fn read_picker_response(reader: &mut impl Read) -> Option<ServerToClientMsg> {
++    let response: ProtoServerToClientMsg = read_protobuf_message_bounded(reader, 8 * 1024 * 1024).ok()?;
++    response.try_into().ok()
++}
++
++fn read_protobuf_message_bounded<T: Message + Default>(
++    reader: &mut impl Read,
++    limit: usize,
+ ) -> std::result::Result<T, IpcReceiveError> {
+     // Read length-prefixed protobuf message
+     let mut len_bytes = [0u8; 4];
+@@ -574,6 +587,9 @@ fn read_protobuf_message<T: Message + Default>(
+         .read_exact(&mut len_bytes)
+         .map_err(|_| IpcReceiveError::Disconnected)?;
+     let len = u32::from_le_bytes(len_bytes) as usize;
++    if len > limit {
++        return Err(IpcReceiveError::Undecodable);
++    }
+
+     let mut buf = vec![0u8; len];
+     reader
+diff --git a/zellij-utils/src/ipc/attention_conversion.rs b/zellij-utils/src/ipc/attention_conversion.rs
+index d1594a0..8367e5f 100644
+--- a/zellij-utils/src/ipc/attention_conversion.rs
++++ b/zellij-utils/src/ipc/attention_conversion.rs
+@@ -456,6 +456,7 @@ impl TryFrom<ProtoSwitchContext> for SwitchContext {
+                 .map(startup_card_from_proto)
+                 .transpose()?,
+             disconnect_others: context.disconnect_others,
++            local_attach: None,
+         })
+     }
+ }
+diff --git a/zellij-utils/src/ipc/tests/roundtrip_tests.rs b/zellij-utils/src/ipc/tests/roundtrip_tests.rs
+index 8244230..4946570 100644
+--- a/zellij-utils/src/ipc/tests/roundtrip_tests.rs
++++ b/zellij-utils/src/ipc/tests/roundtrip_tests.rs
+@@ -490,6 +490,7 @@ fn test_client_messages() {
+                 from_session: Some("api".to_owned()),
+                 startup_card: Some(crate::input::attention::StartupCard::Never),
+                 disconnect_others: false,
++                local_attach: None,
+             }),
+         },
+         is_web_client: true,
+@@ -4413,6 +4414,7 @@ fn test_server_messages() {
+                     from_session: Some("b".to_owned()),
+                     startup_card: Some(crate::input::attention::StartupCard::Always),
+                     disconnect_others: true,
++                    local_attach: None,
+                 }),
+                 ..Default::default()
+             }
+diff --git a/zellij-utils/src/lib.rs b/zellij-utils/src/lib.rs
+index 792e0da..a5d70cb 100644
+--- a/zellij-utils/src/lib.rs
++++ b/zellij-utils/src/lib.rs
+@@ -55,6 +55,8 @@ pub mod session_index;
+ pub mod session_link;
+ #[cfg(not(target_family = "wasm"))]
+ pub mod sessions;
++#[cfg(unix)]
++pub mod nav_query;
+ #[cfg(all(not(target_family = "wasm"), feature = "web_server_capability"))]
+ pub mod web_authentication_tokens;
+ #[cfg(all(not(target_family = "wasm"), feature = "web_server_capability"))]
+diff --git a/zellij-utils/src/nav_query.rs b/zellij-utils/src/nav_query.rs
+new file mode 100644
+index 0000000..a987bfe
+--- /dev/null
++++ b/zellij-utils/src/nav_query.rs
+@@ -0,0 +1,259 @@
++// Compiled into the pinned Zellij binary so the picker uses its native IPC types
++// and session index. One unresponsive socket cannot block discovery.
++use crate::{
++    consts::{is_app_socket_name, is_ipc_socket, ZELLIJ_SOCK_DIR},
++    input::actions::Action,
++    ipc::{read_picker_response, ClientToServerMsg, IpcSenderWithContext, ServerToClientMsg},
++    session_index,
++};
++use interprocess::{
++    local_socket::{prelude::*, ConnectOptions, GenericFilePath, Stream},
++    ConnectWaitMode, TryClone,
++};
++use serde_json::{json, Value};
++use std::{
++    fs,
++    io::{self, BufReader, Read},
++    os::unix::fs::MetadataExt,
++    path::{Path, PathBuf},
++    sync::atomic::{AtomicUsize, Ordering},
++    thread,
++    time::{Duration, Instant},
++};
++
++const REQUEST_LIMIT: Duration = Duration::from_millis(150);
++
++pub fn batch(mode: &str) -> io::Result<Value> {
++    let started = Instant::now();
++    let names = session_index::session_names_by_id();
++    let files = match fs::read_dir(&*ZELLIJ_SOCK_DIR) {
++        Ok(files) => files,
++        Err(error) if error.kind() == io::ErrorKind::NotFound => {
++            return Ok(json!({"version": 1, "sessions": [], "unavailable": 0}));
++        }
++        Err(error) => return Err(error),
++    };
++    let mut endpoints = Vec::new();
++    let mut unavailable = 0;
++    for file in files {
++        let Ok(file) = file else {
++            unavailable += 1;
++            continue;
++        };
++        let Ok(file_type) = file.file_type() else {
++            unavailable += 1;
++            continue;
++        };
++        if !is_ipc_socket(&file_type) {
++            continue;
++        }
++        let Ok(id) = file.file_name().into_string() else {
++            unavailable += 1;
++            continue;
++        };
++        if is_app_socket_name(&id) {
++            continue;
++        }
++        let name = names.get(&id).unwrap_or(&id);
++        // The picker transport uses tab-separated fields and "-" as its empty sentinel.
++        if name == "-" || name.chars().any(char::is_control) {
++            unavailable += 1;
++        } else {
++            let created = file
++                .metadata()
++                .and_then(|metadata| metadata.created().or_else(|_| metadata.modified()))
++                .ok();
++            endpoints.push((name.to_owned(), file.path(), created));
++        }
++    }
++    endpoints.sort_by(|a, b| a.0.cmp(&b.0));
++    let mut duplicates = std::collections::HashSet::new();
++    for pair in endpoints.windows(2) {
++        if pair[0].0 == pair[1].0 {
++            duplicates.insert(pair[0].0.clone());
++        }
++    }
++    unavailable += duplicates.len();
++    endpoints.retain(|(name, _, _)| !duplicates.contains(name));
++    endpoints.sort_by_key(|(_, _, created)| *created);
++    let limit = if mode == "all" && endpoints.len() > 8 {
++        550
++    } else {
++        450
++    };
++    let deadline = started + Duration::from_millis(limit);
++    let next = AtomicUsize::new(0);
++    let mut results = thread::scope(|scope| {
++        let workers: Vec<_> = (0..endpoints.len().min(4))
++            .map(|_| {
++                scope.spawn(|| {
++                    let mut rows = Vec::new();
++                    loop {
++                        let index = next.fetch_add(1, Ordering::Relaxed);
++                        let Some((name, path, _)) = endpoints.get(index) else {
++                            break;
++                        };
++                        let (row, incomplete) = snapshot(name, path, mode, deadline);
++                        rows.push((index, row, incomplete));
++                    }
++                    rows
++                })
++            })
++            .collect();
++        workers
++            .into_iter()
++            .flat_map(|worker| worker.join().unwrap())
++            .collect::<Vec<_>>()
++    });
++    results.sort_by_key(|(index, _, _)| *index);
++    unavailable += results
++        .iter()
++        .filter(|(_, _, incomplete)| *incomplete)
++        .count();
++    let rows: Vec<_> = results.into_iter().filter_map(|(_, row, _)| row).collect();
++    Ok(json!({"version": 1, "sessions": rows, "unavailable": unavailable}))
++}
++
++fn snapshot(name: &str, path: &Path, mode: &str, deadline: Instant) -> (Option<Value>, bool) {
++    let Some(instance) = socket_instance(path) else {
++        return (None, true);
++    };
++    let deadline = deadline.min(Instant::now() + REQUEST_LIMIT);
++    let wants_tabs = matches!(mode, "tabs" | "all");
++    let wants_panes = matches!(mode, "panes" | "all" | "agents");
++    let tabs = if wants_tabs {
++        let action = Action::ListTabs {
++            show_state: false,
++            show_dimensions: false,
++            show_panes: false,
++            show_layout: false,
++            show_all: false,
++            output_json: true,
++        };
++        request(path, Some(action), deadline)
++    } else {
++        None
++    };
++    let panes = if wants_panes {
++        let action = Action::ListPanes {
++            show_tab: false,
++            show_command: false,
++            show_state: false,
++            show_geometry: false,
++            show_all: true,
++            output_json: true,
++        };
++        request(path, Some(action), deadline)
++    } else {
++        None
++    };
++    let missing_view = (wants_tabs && tabs.is_none()) || (wants_panes && panes.is_none());
++    let available = if wants_tabs || wants_panes {
++        tabs.is_some() || panes.is_some()
++    } else {
++        request(path, None, deadline).is_some()
++    };
++    if socket_instance(path).as_deref() != Some(instance.as_str()) {
++        return (None, true);
++    }
++    let row = available
++        .then(|| json!({"name": name, "tabs": tabs, "panes": panes, "instance": instance}));
++    (row, !available || missing_view)
++}
++
++fn request(path: &Path, action: Option<Action>, deadline: Instant) -> Option<Value> {
++    let timeout = deadline.checked_duration_since(Instant::now())?;
++    let stream = ConnectOptions::new()
++        .name(path.to_fs_name::<GenericFilePath>().ok()?)
++        .wait_mode(ConnectWaitMode::Timeout(timeout))
++        .connect_sync()
++        .ok()?;
++    stream
++        .set_send_timeout(Some(deadline.checked_duration_since(Instant::now())?))
++        .ok()?;
++    let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(stream.try_clone().ok()?);
++    let mut receiver = BufReader::new(DeadlineReader { stream, deadline });
++    let probing = action.is_none();
++    let message = action.map_or(ClientToServerMsg::ConnStatus, |action| {
++        ClientToServerMsg::Action {
++            action,
++            terminal_id: None,
++            client_id: None,
++            is_cli_client: true,
++        }
++    });
++    sender.send_client_msg(message).ok()?;
++    loop {
++        if Instant::now() >= deadline {
++            return None;
++        }
++        match read_picker_response(&mut receiver)? {
++            ServerToClientMsg::Log { lines } if !probing => {
++                return serde_json::from_str::<Vec<Value>>(&lines.join("\n"))
++                    .ok()
++                    .map(Value::Array);
++            }
++            ServerToClientMsg::Connected if probing => return Some(Value::Null),
++            ServerToClientMsg::Exit { .. } | ServerToClientMsg::LogError { .. } => return None,
++            _ => {}
++        }
++    }
++}
++
++struct DeadlineReader {
++    stream: Stream,
++    deadline: Instant,
++}
++
++impl Read for DeadlineReader {
++    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
++        let timeout = self
++            .deadline
++            .checked_duration_since(Instant::now())
++            .ok_or(io::ErrorKind::TimedOut)?;
++        self.stream.set_recv_timeout(Some(timeout))?;
++        self.stream.read(buffer)
++    }
++}
++
++/// Fingerprint the bound socket so a preview can reject a replaced endpoint.
++pub fn socket_instance(path: &Path) -> Option<String> {
++    let socket = fs::symlink_metadata(path).ok()?;
++    is_ipc_socket(&socket.file_type()).then(|| {
++        format!(
++            "{:x}-{:x}-{:x}-{:x}",
++            socket.dev(),
++            socket.ino(),
++            socket.ctime(),
++            socket.ctime_nsec()
++        )
++    })
++}
++
++pub fn exact_session(name: &str) -> Option<PathBuf> {
++    crate::sessions::validate_session_name(name).ok()?;
++    let path = crate::sessions::resolve_session_socket_path(name).or_else(|| {
++        (crate::sessions::display_name_for_session_id(name) == name)
++            .then(|| ZELLIJ_SOCK_DIR.join(name))
++    })?;
++    is_ipc_socket(&fs::symlink_metadata(&path).ok()?.file_type()).then_some(path)
++}
++
++pub fn session_instance(name: &str) -> Option<String> {
++    socket_instance(&exact_session(name)?)
++}
++
++pub fn connect_instance(path: &Path, expected: &str, timeout: Duration) -> io::Result<Stream> {
++    let replaced = || io::Error::other("The requested Zellij session ended or was replaced.");
++    if socket_instance(path).as_deref() != Some(expected) {
++        return Err(replaced());
++    }
++    let stream = ConnectOptions::new()
++        .name(path.to_fs_name::<GenericFilePath>()?)
++        .wait_mode(ConnectWaitMode::Timeout(timeout))
++        .connect_sync()?;
++    if socket_instance(path).as_deref() != Some(expected) {
++        return Err(replaced());
++    }
++    Ok(stream)
++}
+diff --git a/zellij-utils/src/session_history.rs b/zellij-utils/src/session_history.rs
+index cb46e7d..6e7664b 100644
+--- a/zellij-utils/src/session_history.rs
++++ b/zellij-utils/src/session_history.rs
+@@ -46,6 +46,15 @@ pub struct SwitchContext {
+     pub startup_card: Option<StartupCard>,
+     #[serde(default)]
+     pub disconnect_others: bool,
++    // Local client policy. The server and remote clients do not carry it.
++    #[serde(skip)]
++    pub local_attach: Option<LocalAttach>,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++pub struct LocalAttach {
++    pub instance: String,
++    pub origin_instance: Option<String>,
+ }
+
+ impl SwitchContext {
+@@ -69,6 +78,7 @@ impl SwitchContext {
+             from_session: Some(from.to_owned()),
+             startup_card: None,
+             disconnect_others: false,
++            local_attach: None,
+         }
+     }
+     pub fn from_plugin_request(
+diff --git a/zellij-utils/src/sessions.rs b/zellij-utils/src/sessions.rs
+index 497528b..224004a 100644
+--- a/zellij-utils/src/sessions.rs
++++ b/zellij-utils/src/sessions.rs
+@@ -240,8 +240,29 @@ pub fn get_sessions_sorted_by_mtime() -> anyhow::Result<Vec<String>> {
+ ///
+ /// On Unix, connects and sends a `ConnStatus` message to verify the server responds.
+ /// On Windows, reads the server PID from the marker file and checks process liveness.
++pub fn exact_session_running(name: &str) -> bool {
++    if validate_session_name(name).is_err() {
++        return false;
++    }
++    let id = match resolve_session_id(name) {
++        Some(id) => id,
++        None if display_name_for_session_id(name) == name => name.to_owned(),
++        None => return false,
++    };
++    #[cfg(unix)]
++    let running = assert_socket_with_timeout(&id, Duration::from_millis(250));
++    #[cfg(not(unix))]
++    let running = assert_socket(&id);
++    running
++}
++
+ #[cfg(unix)]
+ fn assert_socket(name: &str) -> bool {
++    assert_socket_with_timeout(name, Duration::from_secs(5))
++}
++
++#[cfg(unix)]
++fn assert_socket_with_timeout(name: &str, timeout: Duration) -> bool {
+     use crate::consts::ipc_connect;
+     let path = &*ZELLIJ_SOCK_DIR.join(name);
+     match ipc_connect(path) {
+@@ -250,7 +271,7 @@ fn assert_socket(name: &str) -> bool {
+             // read timeout `zellij ls` would block forever on recv below
+             {
+                 use interprocess::local_socket::prelude::*;
+-                let _ = stream.set_recv_timeout(Some(std::time::Duration::from_secs(5)));
++                let _ = stream.set_recv_timeout(Some(timeout));
+             }
+             let mut sender: IpcSenderWithContext<ClientToServerMsg> =
+                 IpcSenderWithContext::new(stream);
