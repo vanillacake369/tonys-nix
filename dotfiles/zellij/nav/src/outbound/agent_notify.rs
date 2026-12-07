@@ -1,4 +1,7 @@
-use super::{picker_query::capture, process::with_wezterm_socket, Runtime};
+use super::{
+    process::{capture, with_wezterm_socket},
+    Runtime,
+};
 use crate::feature::agent_status::{displayed_task, notification_provider};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

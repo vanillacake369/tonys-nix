@@ -1,4 +1,4 @@
-use super::process::run_status;
+use super::process::{capture, run_status};
 use super::{current_pane_is_floating, picker_query, selectable_terminal, Runtime};
 use crate::feature::picker::{
     AgentChoice, PickerAction, PickerMode, PickerPort, PickerView, SessionSnapshot,
@@ -276,9 +276,8 @@ impl PickerPort for Runtime {
             "--",
             &format!("{helper}\t{pane_id}\t{origin}\t{session}"),
         ]);
-        let output =
-            picker_query::capture(command, Instant::now() + Duration::from_secs(1), true, 4096)
-                .map_err(|_| reopen())?;
+        let output = capture(command, Instant::now() + Duration::from_secs(1), true, 4096)
+            .map_err(|_| reopen())?;
         match output.stdout.trim_ascii() {
             b"ok:queued" if output.status.success() => Ok(()),
             _ => Err(reopen()),
