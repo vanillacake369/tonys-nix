@@ -6,7 +6,7 @@
 
 - [KDL 키맵](../../../dotfiles/zellij/config.kdl.base)에서 S는 이미 활성 세션 목록을 열고 T/P는 현재 세션을 조회한다. `Alt+Space`는 명령과 세 모드를 합친다. `Alt+n`은 floating helper와 `previous-target.json`을 통해 직전 탭·pane까지 다룬다. `attention`은 현재 꺼져 있다.
 - [picker](../../../dotfiles/zellij/nav/src/feature/picker.rs)와 [런타임](../../../dotfiles/zellij/nav/src/outbound/mod.rs)은 기존 세션·탭·pane ID를 이미 사용한다. 다만 탭 조회는 현재 세션에 고정되어 있다. 현재 세션 조회와 후보 그룹에 필요한 활성 세션 조회가 중복된다. 탭·pane 경로에는 목적지 확인 실패 시 더 넓은 대상으로 이동하는 fallback과 helper에서 명령 접수를 이동 완료로 보는 분기가 있다.
-- [WASM switcher](../../../dotfiles/zellij/nav/wasm/switcher/src/main.rs)는 세션과 탭 위치·pane ID를 넘겨 전환한다. 기존 [sidecar](../../../dotfiles/zellij/nav/src/feature/sidecar.rs)는 새 터미널 client를 열 수 있다. 플랫폼별 KDL은 [생성기](../../../lib/mk-zellij-config.nix)가 렌더링한다.
+- [WASM switcher](../../../dotfiles/zellij/nav-plugins/src/bin/zellij-nav-switcher.rs)는 세션과 탭 위치·pane ID를 넘겨 전환한다. 기존 [sidecar](../../../dotfiles/zellij/nav/src/feature/sidecar.rs)는 새 터미널 client를 열 수 있다. 플랫폼별 KDL은 [생성기](../../../lib/mk-zellij-config.nix)가 렌더링한다.
 
 ## 여러 세션의 후보와 이동
 
@@ -14,7 +14,7 @@
 2. S는 세션 목록만 읽는다. T는 대상별로 탭 목록, P는 pane 목록, Space는 두 목록을 각각 한 번씩 요청한다. 소수의 작업자와 전체 후보 수집 기한을 둔다. 현재 세션을 먼저 조회하고 정상 응답에서 후보를 조립한다. 실패하거나 시간 초과한 세션의 수를 헤더에 표시하며 늦은 프로세스를 정리한다. 실행 중인 picker에는 조회 시점의 목록이 표시되고, 다시 열면 갱신된다.
 3. 탭의 식별자는 `(session, tab_id)`, pane은 `(session, tab_id, terminal_pane_id)`다. 목록에서 현재 helper와 플러그인·종료 pane을 제외한다. fzf에는 세션·탭·pane 및 에이전트 표식을 포함한 검색 문자열과 내부 선택 키를 넘긴다. 공백·탭·줄바꿈·제어문자로 표시가 깨지지 않게 하고, 선택 키는 그 실행에서 내보낸 후보와 대조한다. 기존 `picker-candidates`·`picker-target`의 TSV/JSON 형식을 유지하되 모드별 대상 범위 변경은 문서화한다. 미리보기는 기본 표시하며 세션에는 메타데이터, pane에는 해당 화면을 표시한다.
 4. 전환의 입력은 호출 client와 live 세션 인스턴스, 대상 탭·pane ID다. 같은 이름으로 재생성된 세션이나 재사용된 ID는 이전 후보로 선택할 수 없어야 한다. 이름 기반 사전 확인과 위치 계산을 두 번 하는 방식은 조회와 전환 사이 경쟁을 막지 못한다. 목적지에서 살아 있는 세션 인스턴스 및 대상 ID를 검증하고 전환을 거부할 수 있는 계약이 필요하다. 다른 세션의 탭은 가능한 경우 그 탭 소속 stable pane ID를 앵커로 삼고, 앵커가 없는 탭은 stable tab ID를 지원하는 경로를 검증한다. 위치 인수만 쓸 경우 재정렬 경쟁에서 올바른 목적지 또는 명시적 실패가 서버에서 보장되는지 확인한다.
-5. 0.46.0 CLI action의 서버 라우팅은 마지막으로 키를 누른 client를 우선한다. 다중 client의 focus/switch를 이 CLI 경로로 처리할 수 없다. 같은 버전의 이름 기반 재연결은 `create: true`이므로 조회 직후 대상이 닫히는 경쟁에서 새 세션을 열 수 있다. 기존 [WASM 경로](../../../dotfiles/zellij/nav/wasm/switcher/src/main.rs)도 동일 재연결을 쓰므로 그대로는 이 조건을 만족하지 않는다. M1은 client에 귀속된 진입점과 이미 실행 중인 세션에만 연결하는 경로를 찾는다. 지원되는 경로가 없으면 해당 조합에서 이동을 실패 처리하고, 세션·대상 식별을 포함한 upstream 릴리스 또는 최소 패치의 도입을 검토한다. 조회만 하는 picker 동작은 별개로 검증할 수 있다. [0.46.0 서버 라우팅](https://github.com/zellij-org/zellij/blob/v0.46.0/zellij-server/src/route.rs#L3214) · [0.46.0 재연결 구현](https://github.com/zellij-org/zellij/blob/v0.46.0/src/commands.rs#L738-L755)
+5. 0.46.0 CLI action의 서버 라우팅은 마지막으로 키를 누른 client를 우선한다. 다중 client의 focus/switch를 이 CLI 경로로 처리할 수 없다. 같은 버전의 이름 기반 재연결은 `create: true`이므로 조회 직후 대상이 닫히는 경쟁에서 새 세션을 열 수 있다. 기존 [WASM 경로](../../../dotfiles/zellij/nav-plugins/src/bin/zellij-nav-switcher.rs)도 동일 재연결을 쓰므로 그대로는 이 조건을 만족하지 않는다. M1은 client에 귀속된 진입점과 이미 실행 중인 세션에만 연결하는 경로를 찾는다. 지원되는 경로가 없으면 해당 조합에서 이동을 실패 처리하고, 세션·대상 식별을 포함한 upstream 릴리스 또는 최소 패치의 도입을 검토한다. 조회만 하는 picker 동작은 별개로 검증할 수 있다. [0.46.0 서버 라우팅](https://github.com/zellij-org/zellij/blob/v0.46.0/zellij-server/src/route.rs#L3214) · [0.46.0 재연결 구현](https://github.com/zellij-org/zellij/blob/v0.46.0/src/commands.rs#L738-L755)
 6. 이동 완료는 원래 client의 실제 목적지로 확인한다. 명령 접수나 client 수 증가만으로 완료 처리하지 않는다. 전역 picker에서 sidecar를 자동 호출하거나 탭→세션, pane→탭으로 목적지를 자동 완화하지 않는다. 실패·부분 이동의 결과를 사용자에게 알리고 기존 검증 함수로 자기 helper만 정리한다. 대화형 오류는 helper에서 읽고 닫을 수 있게 한다. 새 경로는 기존 `zr` 등의 sidecar 동작과 구분한다.
 
 ### 탭 화면 미리보기

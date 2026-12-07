@@ -9,7 +9,6 @@
   notifications ? null,
 }: let
   base = builtins.readFile ../dotfiles/zellij/config.kdl.base;
-  metadataRoot = ../dotfiles/zellij;
 
   pickerModes =
     if pickerPath == null
@@ -21,26 +20,6 @@
     if pickerPath == null
     then agentPickerCommand
     else "export PATH=${pickerPath}:$PATH; ${agentPickerCommand}";
-
-  collectPluginMetadata = path: let
-    entries = builtins.readDir path;
-    names = builtins.attrNames entries;
-    files =
-      builtins.filter
-      (name: entries.${name} == "regular" && name == "zellij-plugin.toml")
-      names;
-    dirs =
-      builtins.filter
-      (
-        name:
-          entries.${name}
-          == "directory"
-          && !(builtins.elem name ["target" ".git" ".direnv"])
-      )
-      names;
-  in
-    (map (name: path + "/${name}") files)
-    ++ builtins.concatLists (map (name: collectPluginMetadata (path + "/${name}")) dirs);
 
   escapeKdlString = value:
     builtins.replaceStrings ["\\" "\""] ["\\\\" "\\\""] value;
@@ -54,15 +33,12 @@
           zellij "${escapeKdlString notifications.zellij}"
       }'';
 
-  pluginMetadata =
-    map
-    (file: builtins.fromTOML (builtins.readFile file))
-    (collectPluginMetadata metadataRoot);
+  pluginMetadata = builtins.fromTOML (builtins.readFile ../dotfiles/zellij/nav-plugins/zellij-plugin.toml);
 
   forgotPluginEntries = builtins.concatStringsSep "\n" (
     map
     (entry: "                \"${escapeKdlString entry.label}\" \"${escapeKdlString entry.keys}\"")
-    (builtins.concatLists (map (metadata: metadata.forgot or []) pluginMetadata))
+    pluginMetadata.forgot
   );
 
   copyCommand =

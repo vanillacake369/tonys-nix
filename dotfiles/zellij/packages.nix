@@ -1,13 +1,8 @@
 {pkgs}: let
-  zellijNavRoot = ./nav;
-  zellijNavSwitcherRoot = ./nav/wasm/switcher;
-  cleanZellijSource = src: excludePrefixes:
+  cleanRustSource = src:
     pkgs.lib.cleanSourceWith {
       inherit src;
-      filter = path: _type: let
-        rel = pkgs.lib.removePrefix "${toString src}/" (toString path);
-      in
-        !(builtins.any (prefix: pkgs.lib.hasPrefix prefix rel) excludePrefixes);
+      filter = path: _type: toString path != "${toString src}/target";
     };
   /*
   * Darwin의 일반 openssl 속성은 부트스트랩 패키지를 가리킬 수 있다.
@@ -72,15 +67,15 @@ in {
   nav = pkgs.rustPlatform.buildRustPackage {
     pname = "zellij-nav";
     version = "0.1.0";
-    src = cleanZellijSource zellijNavRoot ["target/" "wasm/"];
+    src = cleanRustSource ./nav;
     cargoLock.lockFile = ./nav/Cargo.lock;
   };
 
   navPlugins = zellijWasmRustPlatform.buildRustPackage {
-    pname = "zellij-nav-switcher";
+    pname = "zellij-nav-plugins";
     version = "0.1.0";
-    src = cleanZellijSource zellijNavSwitcherRoot ["target/"];
-    cargoLock.lockFile = ./nav/wasm/switcher/Cargo.lock;
+    src = cleanRustSource ./nav-plugins;
+    cargoLock.lockFile = ./nav-plugins/Cargo.lock;
     nativeBuildInputs = [pkgs.pkg-config];
     buildInputs = [wasmOpenSSL];
     OPENSSL_INCLUDE_DIR = "${wasmOpenSSL.dev}/include";
@@ -88,7 +83,7 @@ in {
     doCheck = false;
     buildPhase = ''
       runHook preBuild
-      cargo build --offline --release --target wasm32-wasip1
+      cargo build --offline --locked --release --target wasm32-wasip1
       runHook postBuild
     '';
     installPhase = ''

@@ -1,7 +1,7 @@
 # Zellij Navigation
 
 이 디렉터리는 Zellij keymap, shell compatibility shim, Rust navigation runtime,
-optional WASM backend를 하나의 navigation boundary로 다룬다.
+switcher·notifier WASM을 하나의 navigation boundary로 다룬다.
 
 ## Philosophy
 
@@ -18,10 +18,10 @@ optional WASM backend를 하나의 navigation boundary로 다룬다.
 ## Structure
 
 - `config.kdl.base`: key namespace와 Zellij plugin wiring의 source template.
-- `scripts/`: 기존 keybind와 외부 호출면을 보존하는 얇은 shell shims.
+- `scripts/`: 기존 호출을 전달하는 셸 진입점과 Home Manager의 WASM 권한 등록 스크립트.
 - `nav/`: Rust CLI runtime. feature slice가 model/state/policy를 모으고, outbound
   runtime이 Zellij, fzf, filesystem, shell process boundary를 담당한다.
-- `nav/wasm/switcher/`: protected navigation을 위한 optional Rust WASM backend.
+- `nav-plugins/`: protected navigation의 switcher와 데스크톱 알림의 notifier를 빌드하는 Rust WASM 프로젝트.
 
 ## Project sessions
 
@@ -38,7 +38,7 @@ suffix를 붙인다. `repo-to`에서 basename이
 않도록 자동 생성을 중단한다. 해당 session을 종료한 다음 실행하면 경로별 hash session으로
 전환된다.
 
-프로젝트별 layout은 `modules/shell/zellij.hm.nix`의 중앙 `projectLayouts` attrset에
+프로젝트별 layout은 [Home Manager 모듈](../../modules/zellij.home.nix)의 중앙 `projectLayouts` attrset에
 canonical path 또는 basename key로 선언한다. 저장소 안의 설정 파일이나 명령은 읽거나
 실행하지 않는다. 매핑이 없으면 JSON `layout`은 `null`이며 새 세션은 프로젝트 cwd에서
 전역 `default_layout`(현재 `compact`)을 그대로 따른다.
@@ -70,7 +70,8 @@ background 생성한다. 이미 실행 중인 session은 그대로 두고, attac
 ## AGENTS와 완료 알림
 
 `just apply home` 이후 시작한 Zellij 세션에서 `Alt+a`를 누르면 상태 표시줄에
-`AGENT`가 표시된다. 이어서 `s`를 누르면 실행 중인 세션의 에이전트를 검색하고
+`AGENT`가 표시된다. 에이전트 모드는 Zellij 0.46.0이 제공하는 내장 모드 식별자
+`tmux`를 사용한다. 이어서 `s`를 누르면 실행 중인 세션의 에이전트를 검색하고
 미리 볼 수 있다. `j/k`로 행을 옮기고 `/`로 검색하고 `Tab`으로 미리보기를 토글한다.
 `Ctrl+r`로 목록을 새로고침하면 검색어와 계속 선택할 수 있는 행을 유지한다.
 `Enter`는 현재 세션의 pane을 열고 `Esc`는 원래 화면으로 돌아간다. 다른 세션을

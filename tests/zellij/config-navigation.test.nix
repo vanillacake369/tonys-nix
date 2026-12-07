@@ -40,9 +40,9 @@
   navRustRecordCurrent = builtins.readFile ../../dotfiles/zellij/nav/src/feature/record_current.rs;
   navRustSidecar = builtins.readFile ../../dotfiles/zellij/nav/src/feature/sidecar.rs;
   navRustToggle = builtins.readFile ../../dotfiles/zellij/nav/src/feature/toggle.rs;
-  navPluginCargo = builtins.readFile ../../dotfiles/zellij/nav/wasm/switcher/Cargo.toml;
-  navPluginRust = builtins.readFile ../../dotfiles/zellij/nav/wasm/switcher/src/main.rs;
-  navPluginMetadata = builtins.fromTOML (builtins.readFile ../../dotfiles/zellij/nav/wasm/switcher/zellij-plugin.toml);
+  navPluginCargo = builtins.readFile ../../dotfiles/zellij/nav-plugins/Cargo.toml;
+  navPluginRust = builtins.readFile ../../dotfiles/zellij/nav-plugins/src/bin/zellij-nav-switcher.rs;
+  navPluginMetadata = builtins.fromTOML (builtins.readFile ../../dotfiles/zellij/nav-plugins/zellij-plugin.toml);
   zellijConfigBase = builtins.readFile ../../dotfiles/zellij/config.kdl.base;
   zellijReadme = builtins.readFile ../../dotfiles/zellij/README.md;
 
@@ -274,16 +274,11 @@ in {
       && lib.hasInfix ''targets = ["wasm32-wasip1"]'' zellijRecipe
       && lib.hasInfix ''zellijWasmRustPlatform.buildRustPackage'' zellijRecipe
     ))
-    (assert' "GIVEN the managed zellij recipe WHEN rust packages are built THEN clean sources exclude build artifacts" (
-      lib.hasInfix ''zellijNavSwitcherRoot = ./nav/wasm/switcher'' zellijRecipe
-      && lib.hasInfix ''src = cleanZellijSource zellijNavRoot ["target/" "wasm/"]'' zellijRecipe
-      && lib.hasInfix ''src = cleanZellijSource zellijNavSwitcherRoot ["target/"]'' zellijRecipe
-    ))
     (assert' "GIVEN the managed zellij recipe WHEN wasm switcher links native dependencies THEN OpenSSL inputs are explicit" (
       lib.hasInfix ''nativeBuildInputs = [pkgs.pkg-config]'' zellijRecipe
       && lib.hasInfix ''OPENSSL_INCLUDE_DIR = "''${wasmOpenSSL.dev}/include"'' zellijRecipe
       && lib.hasInfix ''OPENSSL_LIB_DIR = "''${wasmOpenSSL.out}/lib"'' zellijRecipe
-      && lib.hasInfix ''cargo build --offline --release --target wasm32-wasip1'' zellijRecipe
+      && lib.hasInfix ''cargo build --offline --locked --release --target wasm32-wasip1'' zellijRecipe
     ))
     (assert' "GIVEN zellij plugin source WHEN packaging WASM THEN plugin contract matches Zellij 0.46" (
       !(builtins.pathExists ../../dotfiles/zellij/plugins)

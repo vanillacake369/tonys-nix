@@ -1,5 +1,5 @@
 [package]
-name = "zellij-nav-switcher"
+name = "zellij-nav-plugins"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"

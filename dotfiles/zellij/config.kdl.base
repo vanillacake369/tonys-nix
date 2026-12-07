@@ -6,7 +6,7 @@ keybinds clear-defaults=true {
     locked {
         bind "Ctrl g" { SwitchToMode "normal"; }
     }
-    // Dedicated prefix for agent shortcuts, using Zellij's unused tmux mode.
+    // Agent mode (AGENT in the bar) uses Zellij's built-in tmux identifier.
     tmux {
         bind "n" { SwitchToMode "normal"; GoToNextAttention; }
         bind "s" {
