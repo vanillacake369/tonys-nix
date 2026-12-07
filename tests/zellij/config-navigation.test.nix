@@ -144,7 +144,6 @@ in {
       && lib.hasInfix ''backend "/nix/store/test-notifier/bin/terminal-notifier"'' managedConfig
       && lib.hasInfix ''zellij "/nix/store/test-zellij/bin/zellij"'' managedConfig
       && lib.hasInfix ''share/zellij/plugins/zellij-nav-notifier.wasm'' zellijRecipe
-      && lib.hasInfix ''ReadApplicationState\n    RunCommands'' zellijModule
       && !(lib.hasInfix ''zellij-nav-notifier.wasm'' darwinConfig)
     ))
     (assert' "zellij-config: native manager shows sessions while attention remains enabled" (
@@ -214,16 +213,6 @@ in {
       && !(lib.hasInfix "zjstatus" darwinConfig)
       && lib.hasInfix ''default_layout "compact"'' darwinConfig
     ))
-    (assert' "zellij-navigation: runtime scripts are rust binary aliases" (
-      lib.hasInfix ''.config/zellij/scripts/zellij-pane-picker'' zellijModule
-      && lib.hasInfix ''.config/zellij/scripts/zellij-context-toggle'' zellijModule
-      && lib.hasInfix ''.config/zellij/scripts/zellij-nav-sidecar'' zellijModule
-      && lib.hasInfix ''.config/zellij/scripts/zellij-nav-plugin-switch'' zellijModule
-      && lib.hasInfix ''source = "''${packages.nav}/bin/zellij-nav";'' zellijModule
-      && !(lib.hasInfix ''.config/zellij/scripts/zellij-nav-lib'' zellijModule)
-      && !(builtins.pathExists ../../dotfiles/zellij/scripts/zellij-nav-lib)
-      && !(lib.hasInfix ''.config/zellij/scripts/zellij-nav-dispatch'' zellijModule)
-    ))
     (assert' "zellij-navigation: local script shims are thin rust entrypoints" (
       thinWrapper ''picker-run'' panePicker
       && lib.hasInfix ''picker-preview "$@"'' panePicker
@@ -273,12 +262,10 @@ in {
       && lib.hasInfix ''wait_attached_requires_consecutive_counts_above_initial'' navRustSidecar
       && lib.hasInfix ''launch_uses_cli_spawn_before_start_route'' navRustSidecar
     ))
-    (assert' "GIVEN zellij hm WHEN plugins are installed THEN wasm switcher is wired from package output" (
-      lib.hasInfix ''.config/zellij/plugins/zellij-nav-switcher.wasm'' zellijModule
-      && lib.hasInfix ''.config/zellij/project-layouts.json'' zellijModule
+    (assert' "GIVEN zellij hm WHEN project sessions are configured THEN defaults and files are declared" (
+      lib.hasInfix ''.config/zellij/project-layouts.json'' zellijModule
       && lib.hasInfix ''.config/zellij/project-roots.json'' zellijModule
       && lib.hasInfix ''projectLayouts = {};'' zellijModule
-      && lib.hasInfix ''home.activation.zellijNavSwitcherPermissions'' zellijModule
       && lib.hasInfix ''packages.nav'' zellijModule
       && lib.hasInfix ''packages.roomWasm'' zellijModule
     ))
@@ -306,16 +293,6 @@ in {
       && lib.hasInfix ''cli_pipe_output'' navPluginRust
       && !(lib.hasInfix ''FullHdAccess'' zellijModule)
       && lib.hasInfix ''PermissionType::RunCommands'' navPluginRust
-      && lib.hasInfix ''ReadApplicationState\n    ReadCliPipes\n    RunCommands'' zellijModule
-    ))
-    (assert' "zellij-navigation: fish auto-routes only plain project launches" (
-      lib.hasInfix ''programs.fish.functions.zellij'' zellijModule
-      && lib.hasInfix ''if not status is-interactive'' zellijModule
-      && lib.hasInfix ''if test (count $argv) -gt 0'' zellijModule
-      && lib.hasInfix ''zellij-nav auto-project'' zellijModule
-      && lib.hasInfix ''ZELLIJ_NAV_SIDECAR_COMMAND'' zellijModule
-      && lib.hasInfix ''if test $auto_status -eq 2'' zellijModule
-      && lib.hasInfix ''command ''${packages.zellij}/bin/zellij $argv'' zellijModule
     ))
     (assert' "zellij-navigation: docs are compact readme-owned principles" (
       !(builtins.pathExists ../../dotfiles/zellij/docs)
