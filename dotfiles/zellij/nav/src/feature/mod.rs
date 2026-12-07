@@ -4,6 +4,7 @@ pub mod diagnose;
 pub mod helper;
 pub mod navigate;
 pub mod picker;
+mod picker_rows;
 pub mod plugin_switch;
 pub mod record_current;
 pub mod repo;
