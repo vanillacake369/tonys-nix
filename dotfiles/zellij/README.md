@@ -1,14 +1,12 @@
 # Zellij Navigation
 
-이 디렉터리는 Zellij keymap, shell compatibility shim, Rust navigation runtime,
-switcher·notifier WASM을 하나의 navigation boundary로 다룬다.
+이 디렉터리는 Zellij 키 설정, Rust 탐색 CLI와 플러그인의 패키징을 관리한다.
 
 ## Philosophy
 
 - Zellij은 `Alt` direct binding과 native mode를 맡고, foreground TUI는 `Ctrl`과
   plain search input을 소유한다.
-- Bash는 entrypoint compatibility만 유지한다. 상태 전이, routing, validation,
-  logging은 Rust runtime이 소유한다.
+- 탐색 명령은 같은 Rust 바이너리를 실행한다. Bash는 Home Manager의 플러그인 권한 등록에만 쓴다.
 - Navigation state는 "현재 위치"가 아니라 "돌아갈 위치"를 기록한다. 그래서 picker
   이동과 context toggle은 같은 `previous-target` 계약을 공유한다.
 - Protected client는 기본적으로 보수적으로 다룬다. 장시간 실행 명령이 감지되면
@@ -18,10 +16,15 @@ switcher·notifier WASM을 하나의 navigation boundary로 다룬다.
 ## Structure
 
 - `config.kdl.base`: key namespace와 Zellij plugin wiring의 source template.
-- `scripts/`: 기존 호출을 전달하는 셸 진입점과 Home Manager의 WASM 권한 등록 스크립트.
-- `nav/`: Rust CLI runtime. feature slice가 model/state/policy를 모으고, outbound
-  runtime이 Zellij, fzf, filesystem, shell process boundary를 담당한다.
+- [`packages.nix`](packages.nix)는 관리 Zellij와 탐색 CLI, WASM 플러그인의 빌드를 선언한다.
+  고정 버전에 적용하는 변경은 [네이티브](native.patch)와 [내장 UI](builtin-ui.patch) 빌드 단위로 둔다.
+- `scripts/`: Home Manager의 WASM 권한 등록 스크립트.
+- `nav/`: 탐색 정책과 Zellij·fzf 연동을 기능별 파일에 둔 Rust CLI.
 - `nav-plugins/`: protected navigation의 switcher와 데스크톱 알림의 notifier를 빌드하는 Rust WASM 프로젝트.
+
+패치는 Nix가 가져온 Zellij 0.46.0 소스에 빌드 전에 적용한다. 네이티브 패치는
+세션 조회, 현재 WezTerm 클라이언트 전환, 알림 이벤트를 추가한다. 내장 UI 패치는
+compact bar와 Session Manager에 적용한다.
 
 ## Project sessions
 
@@ -58,8 +61,7 @@ background 생성한다. 이미 실행 중인 session은 그대로 두고, attac
 
 ## Principles
 
-- Feature slice는 데이터 모델과 정책을 가까이 둔다. cross-feature observation과 IO는
-  outbound boundary를 통해 주입해 테스트 가능성을 유지한다.
+- 기능별 파일은 데이터 모델과 정책을 함께 둔다. 외부 호출은 기능별 인터페이스로 주입해 테스트한다.
 - 상태 갱신은 짧은 filesystem lease lock 안에서 수행한다. 외부 store보다 atomic
   directory lock이 이 문제의 실패 범위를 작게 만든다.
 - Helper pane은 검증된 경우에만 self-close한다. 불확실한 상황에서는 사용자 작업 pane을
@@ -96,12 +98,13 @@ background 생성한다. 이미 실행 중인 session은 그대로 두고, attac
 3. 이미 사용 중인 세션이 둘이면 첫 세션에서 테스트를 보낸 뒤 `Alt+s → w`로
    두 번째 세션을 열고 배너를 클릭한다. 같은 WezTerm pane에서 첫 세션이 보여야 한다.
 
-현재 WezTerm pane이 일반 셸이거나 대상 세션이 종료된 경우 그 화면을 유지한다.
+현재 WezTerm pane이 일반 셸이거나 알림을 보낸 세션이 종료된 경우 그 화면을 유지한다.
+같은 이름으로 시작한 새 세션도 이전 알림의 대상에서 제외한다. 전환 요청이 접수된 뒤
+연결 전에 대상이 사라지면 살아 있는 출발 세션으로 돌아간다.
 macOS 시스템 설정에서 `terminal-notifier` 알림을 허용한다. Linux의 데스크톱
-알림은 로컬 알림 서비스를 사용한다. 이전 세대에서 띄운 배너와 이미 시작된
-이전 세대의 자동 알림 플러그인은 각각 로드 당시의 클릭 동작과 실행 경로를 사용한다.
-위 절차의 수동 테스트는 기존 세션을 재사용하며, 새로 시작한 서버의 자동 알림은
-Home Manager가 관리하는 경로에서 최신 명령을 실행한다.
+알림은 로컬 알림 서비스를 사용한다. 새 관리 Zellij는 인스턴스 정보가 없는
+예전 배너에서 받은 전환 요청을 거절한다. 이전 서버에서도 배너는 표시되며,
+자동 알림에서 클릭 이동을 사용하려면 새 관리 서버와 클라이언트를 시작한다.
 
 ### Codex 훅을 쓰는 경우
 
@@ -147,14 +150,16 @@ Codex를 다시 열고 `/hooks`로 사용자 훅을 확인 및 승인한 다음,
 건너뛴다. 작업 제목만 전달하며 프롬프트와 답변 본문은 사용하지 않는다.
 Zellij 0.46.0이 `Done → Idle`을 한 번에 처리하거나 벨을 우선 표시하면 완료
 이벤트가 생략될 수 있다. 위 Codex 훅은 사용자 턴 ID로 이 경우를 보완한다.
-훅 알림은 제목 없이도 해당 Zellij 세션으로 연결할 수 있다. 기본 배너에는 사용 중인
-에이전트 빌드의 OSC 7501 상태 전송이 필요하다.
+훅 알림은 제목 없이도 해당 Zellij 세션으로 연결할 수 있다. 기본 배너에는 사용 중인 에이전트 빌드의 OSC 7501 상태 전송이 필요하다.
 [Zellij Inbox](https://zellij.dev/documentation/inbox.html) ·
 [Codex hooks](https://developers.openai.com/codex/hooks)
 
-## Verification
+## 검증
 
-주요 guardrail은 Rust unit tests, shell hook tests, generated Zellij config Nix
-assertions, formatter/linter 조합으로 확인한다. WASM derivation은 빌드 시간이 길 수
-있으므로 일상 검증에서는 metadata/format check를 우선하고, release artifact 검증이
-필요할 때만 별도로 빌드한다.
+`just test`는 생성 KDL, Home Manager 배선, Rust 정책과 Zellij CLI의 통합 흐름을 확인한다.
+변경 범위가 좁으면 `bats tests/zellij-picker.bats`처럼 해당 테스트 파일을 실행한다.
+
+관리 Zellij를 실제로 빌드한 뒤 UI나 패키징을 확인할 때는 사용자 홈·캐시·소켓과 분리한
+PTY에서 두 세션과 두 클라이언트를 쓴다. 선택을 요청한 클라이언트만 움직이는지, 선택
+직전에 대상이 사라져도 이력이 보존되는지, 분리된 세션의 완료 보고가 알림으로 전달되는지
+확인한다. 데스크톱 알림은 테스트용 백엔드로 페이로드와 중복 호출을 확인할 수 있다.
