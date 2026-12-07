@@ -57,7 +57,6 @@
       (import ./pkgs/python-lsp.overlay.nix)
       (import ./pkgs/terraform.overlay.nix)
       (import ./pkgs/wayland-ime.overlay.nix)
-      (import ./pkgs/zellij.overlay.nix)
       (_final: prev: {
         neovim-unwrapped =
           nixpkgs-neovim.legacyPackages.${prev.stdenv.hostPlatform.system}.neovim-unwrapped;
@@ -122,9 +121,29 @@
         userProfiles;
     in
       {
-        guard-tests = pkgs.runCommand "guard-tests" {} ''
-          echo '${builtins.toJSON tests.summary}' > "$out"
-        '';
+        guard-tests = let
+          zellijChecks = lib.concatLists (lib.mapAttrsToList (
+              profile: homeConfig:
+                lib.mapAttrsToList (
+                  name: pass:
+                    if pass
+                    then true
+                    else throw "FAIL: ${profile} Zellij ${name}"
+                ) (import ./tests/zellij/package-wiring.nix {
+                  inherit lib pkgs;
+                  stockPkgs = nixpkgs.legacyPackages.${system};
+                  homeConfig = homeConfig.config;
+                })
+            )
+            homeConfigs);
+          summary = {
+            total = tests.summary.total + builtins.length zellijChecks;
+            passed = tests.summary.passed + builtins.length (builtins.filter lib.id zellijChecks);
+          };
+        in
+          pkgs.runCommand "guard-tests" {} ''
+            echo '${builtins.toJSON summary}' > "$out"
+          '';
         formatting = treefmtEval.${system}.config.build.check self;
       }
       // lib.optionalAttrs (builtins.elem system homeActivationCheckSystems) {

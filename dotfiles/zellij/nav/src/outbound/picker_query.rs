@@ -1,4 +1,4 @@
-use crate::feature::picker::{PickerView, SessionSnapshot};
+use crate::feature::picker::{PickerMode, PickerView, SessionSnapshot, SessionViews};
 use crate::feature::tab_preview::{Pane, TabSnapshot};
 use serde::Deserialize;
 use serde_json::Value;
@@ -6,21 +6,57 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::{net::UnixStream, process::CommandExt};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const TAB_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
-pub(super) fn session_snapshot(deadline: Instant) -> Result<SessionSnapshot, String> {
+pub(super) fn branch(cwd: &str) -> Option<String> {
+    if !Path::new(cwd).is_absolute() {
+        return None;
+    }
+    let mut command = Command::new("git");
+    command
+        .args([
+            "--no-optional-locks",
+            "-C",
+            cwd,
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "HEAD",
+        ])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR");
+    let output = capture(
+        command,
+        Instant::now() + Duration::from_millis(50),
+        false,
+        4096,
+    )
+    .ok()?;
+    let branch = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .strip_suffix('\n')?;
+    (output.status.success() && !branch.is_empty()).then(|| branch.to_owned())
+}
+
+pub(super) fn session_snapshot(
+    mode: &PickerMode,
+    deadline: Instant,
+) -> Result<SessionSnapshot, String> {
     let mut command = Command::new("zellij");
     command
         .args(["list-sessions", "--no-formatting"])
+        .env("ZELLIJ_NAV_PICKER_QUERY", mode.batch_name())
         // The current marker suppresses the exited marker when both would match.
         .env_remove("ZELLIJ_SESSION_NAME");
     let output = capture(command, deadline, true, usize::MAX).map_err(|error| error.to_string())?;
     if output.status.success() {
         let list = std::str::from_utf8(&output.stdout).map_err(|error| error.to_string())?;
-        return parse_session_list(list);
+        return parse_session_list(list).or_else(|_| parse_batch(list, mode));
     }
     if output.status.code() == Some(1)
         && output.stdout.is_empty()
@@ -30,9 +66,64 @@ pub(super) fn session_snapshot(deadline: Instant) -> Result<SessionSnapshot, Str
             active: Vec::new(),
             current: None,
             unavailable: 0,
+            views: None,
         });
     }
     Err("Zellij session list command failed".to_owned())
+}
+
+fn parse_batch(output: &str, mode: &PickerMode) -> Result<SessionSnapshot, String> {
+    #[derive(Deserialize)]
+    struct Batch {
+        version: u8,
+        sessions: Vec<BatchSession>,
+        unavailable: usize,
+    }
+    #[derive(Deserialize)]
+    struct BatchSession {
+        name: String,
+        #[serde(flatten)]
+        views: SessionViews,
+    }
+    let malformed = || "Unrecognized Zellij picker batch response".to_owned();
+    let batch: Batch = serde_json::from_str(output).map_err(|_| malformed())?;
+    if batch.version != 1 {
+        return Err(malformed());
+    }
+    let mut active = Vec::new();
+    let mut views = HashMap::new();
+    for session in batch.sessions {
+        let has_tabs = session.views.tabs.is_some();
+        let has_panes = session.views.panes.is_some();
+        let valid_views = match mode {
+            PickerMode::All => has_tabs || has_panes,
+            PickerMode::Tabs => has_tabs && !has_panes,
+            PickerMode::Panes | PickerMode::Agents => has_panes && !has_tabs,
+            PickerMode::Commands | PickerMode::Sessions => !has_tabs && !has_panes,
+        };
+        if session.name.is_empty()
+            || session.name == "-"
+            || session.name.chars().any(char::is_control)
+            || session.views.instance.as_deref().is_some_and(|instance| {
+                instance.is_empty()
+                    || !instance
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+            })
+            || !valid_views
+            || views.contains_key(&session.name)
+        {
+            return Err(malformed());
+        }
+        active.push(session.name.clone());
+        views.insert(session.name, session.views);
+    }
+    Ok(SessionSnapshot {
+        active,
+        current: None,
+        unavailable: batch.unavailable,
+        views: Some(views),
+    })
 }
 
 pub(super) fn parse_session_list(output: &str) -> Result<SessionSnapshot, String> {
@@ -40,6 +131,7 @@ pub(super) fn parse_session_list(output: &str) -> Result<SessionSnapshot, String
         active: Vec::new(),
         current: None,
         unavailable: 0,
+        views: None,
     };
     let mut names = BTreeSet::new();
     let malformed = || "Unrecognized Zellij session list response".to_owned();
@@ -136,6 +228,10 @@ pub(super) fn session_action(session: &str) -> Command {
 
 fn session_command(session: &str) -> Command {
     let mut command = Command::new("zellij");
+    command.env("ZELLIJ_NAV_PICKER_EXACT", "1");
+    if std::env::var("ZELLIJ_NAV_PREVIEW_INSTANCE").as_deref() == Ok("-") {
+        command.env_remove("ZELLIJ_NAV_PREVIEW_INSTANCE");
+    }
     if session.starts_with('-') {
         command.arg(format!("--session={session}"));
     } else {
@@ -269,7 +365,7 @@ enum Capture {
     Ready,
 }
 
-fn capture(
+pub(super) fn capture(
     command: Command,
     deadline: Instant,
     own_process_group: bool,
@@ -383,6 +479,18 @@ fn read_available(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_keeps_one_view_of_a_partial_session_and_checks_the_preview_instance() {
+        let output = r#"{"version":1,"sessions":[{"name":"work","tabs":[],"panes":null,"instance":"1-2-3-4"}],"unavailable":1}"#;
+        let snapshot = parse_batch(output, &PickerMode::All).unwrap();
+        assert_eq!(snapshot.unavailable, 1);
+        assert_eq!(snapshot.active, ["work"]);
+        let views = snapshot.views.unwrap();
+        assert_eq!(views["work"].instance.as_deref(), Some("1-2-3-4"));
+        assert!(views["work"].tabs.is_some() && views["work"].panes.is_none());
+        assert!(parse_batch(&output.replace("1-2-3-4", "malformed"), &PickerMode::All).is_err());
+    }
 
     #[test]
     fn session_list_preserves_names_and_checks_status_after_the_timestamp() {

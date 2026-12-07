@@ -14,9 +14,14 @@
     fishPath = "/nix/store/test-fish/bin/fish";
     pluginDir = "/Users/test/.config/zellij/plugins";
     pickerPath = "/nix/store/test-zellij/bin:/nix/store/test-fzf/bin";
+    notifications = {
+      command = "/nix/store/test-nav/bin/zellij-nav";
+      backend = "/nix/store/test-notifier/bin/terminal-notifier";
+      zellij = "/nix/store/test-zellij/bin/zellij";
+    };
   };
   zellijModule = builtins.readFile ../../modules/zellij.home.nix;
-  zellijOverlay = builtins.readFile ../../pkgs/zellij.overlay.nix;
+  zellijRecipe = builtins.readFile ../../dotfiles/zellij/packages.nix;
   panePicker = builtins.readFile ../../dotfiles/zellij/scripts/zellij-pane-picker;
   contextToggle = builtins.readFile ../../dotfiles/zellij/scripts/zellij-context-toggle;
   diagnoseContext = builtins.readFile ../../dotfiles/zellij/scripts/zellij-nav-diagnose-context;
@@ -36,7 +41,7 @@
   navRustSidecar = builtins.readFile ../../dotfiles/zellij/nav/src/feature/sidecar.rs;
   navRustToggle = builtins.readFile ../../dotfiles/zellij/nav/src/feature/toggle.rs;
   navPluginCargo = builtins.readFile ../../dotfiles/zellij/nav/wasm/switcher/Cargo.toml;
-  navPluginRust = builtins.readFile ../../dotfiles/zellij/nav/wasm/switcher/src/lib.rs;
+  navPluginRust = builtins.readFile ../../dotfiles/zellij/nav/wasm/switcher/src/main.rs;
   navPluginMetadata = builtins.fromTOML (builtins.readFile ../../dotfiles/zellij/nav/wasm/switcher/zellij-plugin.toml);
   zellijConfigBase = builtins.readFile ../../dotfiles/zellij/config.kdl.base;
   zellijReadme = builtins.readFile ../../dotfiles/zellij/README.md;
@@ -63,6 +68,7 @@
     && !(lib.hasInfix ''awk'' file);
 in {
   results = [
+    (assert' "zellij-packaging: project Rust changes are applied as source patches" (!(lib.hasInfix "substituteInPlace" zellijRecipe)))
     (assert' "zellij-config: platform clipboard and deterministic paths" (
       lib.hasInfix ''copy_command "pbcopy"'' darwinConfig
       && lib.hasInfix ''copy_command "xclip -selection clipboard"'' linuxConfig
@@ -75,6 +81,10 @@ in {
       && lib.hasInfix ''fish_features "no-query-term"'' linuxConfig
       && lib.hasInfix "keybinds clear-defaults=true" darwinConfig
       && lib.hasInfix ''bind "Ctrl g" { SwitchToMode "locked"; }'' darwinConfig
+    ))
+    (assert' "zellij-config: losing the terminal detaches and preserves the session" (
+      lib.hasInfix "\non_force_close \"detach\"\n" darwinConfig
+      && lib.hasInfix "\non_force_close \"detach\"\n" linuxConfig
     ))
     (assert' "zellij-config: zellij 0.45 keybindings are explicit under cleared defaults" (
       builtins.all (binding: lib.hasInfix binding darwinConfig) [
@@ -112,8 +122,42 @@ in {
     (assert' "zellij-config: managed picker opens in a non-login shell with packaged tools" (
       builtins.all (mode:
         lib.hasInfix ''Run "/bin/sh" "-c" "PATH=/nix/store/test-zellij/bin:/nix/store/test-fzf/bin:$PATH ZELLIJ_NAV_HELPER=1 ZELLIJ_NAV_PROTECTED_STRATEGY=plugin exec ~/.config/zellij/scripts/zellij-pane-picker --${mode}"'' managedConfig)
-      ["sessions" "tabs" "panes" "all"]
-      && lib.hasInfix ''Run "sh" "-lc" "ZELLIJ_NAV_HELPER=1 ZELLIJ_NAV_PROTECTED_STRATEGY=plugin exec ~/.config/zellij/scripts/zellij-pane-picker --session-manager"'' managedConfig
+      ["sessions" "tabs" "panes" "all" "session-manager"]
+    ))
+    (assert' "zellij-config: agent prefix waits for s and advertises the dashboard" (
+      lib.hasInfix ''bind "Alt a" { SwitchToMode "tmux"; }'' managedConfig
+      && lib.hasInfix ''
+        tmux {
+                bind "n" { SwitchToMode "normal"; GoToNextAttention; }
+                bind "s" {
+                    SwitchToMode "normal"
+                    MessagePlugin "nav-agents"''
+      managedConfig
+      && lib.hasInfix ''nav-agents location="file:/Users/test/.config/zellij/plugins/zellij-nav-switcher.wasm"'' managedConfig
+      && lib.hasInfix ''picker_command "export PATH=/nix/store/test-zellij/bin:/nix/store/test-fzf/bin:$PATH; exec ~/.config/zellij/scripts/zellij-pane-picker --agents"'' managedConfig
+      && lib.hasInfix ''"AGENTS / Dashboard" "Alt+a → s"'' managedConfig
+      && lib.hasInfix ''"AGENTS / Next alert" "Alt+a → n"'' managedConfig
+    ))
+    (assert' "zellij-config: managed desktop notifier loads without a pane" (
+      lib.hasInfix ''"file:/Users/test/.config/zellij/plugins/zellij-nav-notifier.wasm"'' managedConfig
+      && lib.hasInfix ''command "/nix/store/test-nav/bin/zellij-nav"'' managedConfig
+      && lib.hasInfix ''backend "/nix/store/test-notifier/bin/terminal-notifier"'' managedConfig
+      && lib.hasInfix ''zellij "/nix/store/test-zellij/bin/zellij"'' managedConfig
+      && lib.hasInfix ''share/zellij/plugins/zellij-nav-notifier.wasm'' zellijRecipe
+      && lib.hasInfix ''ReadApplicationState\n    RunCommands'' zellijModule
+      && !(lib.hasInfix ''zellij-nav-notifier.wasm'' darwinConfig)
+    ))
+    (assert' "zellij-config: native manager shows sessions while attention remains enabled" (
+      lib.hasInfix "\n    session-manager location=\"zellij:session-manager\" {\n        sessions_only true\n    }\n" managedConfig
+      && lib.hasInfix ''zellij-utils/assets/plugins/session-manager.wasm'' zellijRecipe
+      && !(lib.hasInfix ''ToggleSessionCard'' managedConfig)
+      && !(lib.hasInfix ''"AGENTS / Inbox"'' managedConfig)
+      && lib.hasInfix ''
+        attention {
+            enabled true
+            host_status false
+            startup_card "never"''
+      managedConfig
     ))
     (assert' "zellij-config: forgot plugin entries are generated from plugin metadata" (
       navPluginMetadata.forgot
@@ -163,7 +207,7 @@ in {
     (assert' "zellij-config: removed custom leader and layout wiring" (
       !(lib.hasInfix "zellij-autolock" darwinConfig)
       && !(lib.hasInfix ''bind "Alt z"'' darwinConfig)
-      && !(lib.hasInfix ''SwitchToMode "tmux"'' darwinConfig)
+      && builtins.length (lib.splitString ''SwitchToMode "tmux"'' darwinConfig) == 2
       && !(builtins.pathExists ../../dotfiles/zellij/layouts/default.kdl)
       && !(builtins.pathExists ../../dotfiles/zellij/layouts/minimal.kdl)
       && !(lib.hasInfix "zjstatus" zellijModule)
@@ -175,7 +219,7 @@ in {
       && lib.hasInfix ''.config/zellij/scripts/zellij-context-toggle'' zellijModule
       && lib.hasInfix ''.config/zellij/scripts/zellij-nav-sidecar'' zellijModule
       && lib.hasInfix ''.config/zellij/scripts/zellij-nav-plugin-switch'' zellijModule
-      && lib.hasInfix ''source = "''${pkgs.zellij-nav}/bin/zellij-nav";'' zellijModule
+      && lib.hasInfix ''source = "''${packages.nav}/bin/zellij-nav";'' zellijModule
       && !(lib.hasInfix ''.config/zellij/scripts/zellij-nav-lib'' zellijModule)
       && !(builtins.pathExists ../../dotfiles/zellij/scripts/zellij-nav-lib)
       && !(lib.hasInfix ''.config/zellij/scripts/zellij-nav-dispatch'' zellijModule)
@@ -235,32 +279,34 @@ in {
       && lib.hasInfix ''.config/zellij/project-roots.json'' zellijModule
       && lib.hasInfix ''projectLayouts = {};'' zellijModule
       && lib.hasInfix ''home.activation.zellijNavSwitcherPermissions'' zellijModule
-      && lib.hasInfix ''pkgs.zellij-nav'' zellijModule
-      && lib.hasInfix ''pkgs.zellij-room-wasm'' zellijModule
+      && lib.hasInfix ''packages.nav'' zellijModule
+      && lib.hasInfix ''packages.roomWasm'' zellijModule
     ))
-    (assert' "GIVEN zellij overlay WHEN wasm package is built THEN rust toolchain target is declared" (
-      lib.hasInfix ''prev.rust-bin.stable.latest.default.override'' zellijOverlay
-      && lib.hasInfix ''targets = ["wasm32-wasip1"]'' zellijOverlay
-      && lib.hasInfix ''zellijWasmRustPlatform.buildRustPackage'' zellijOverlay
+    (assert' "GIVEN the managed zellij recipe WHEN wasm package is built THEN rust toolchain target is declared" (
+      lib.hasInfix ''pkgs.rust-bin.stable.latest.default.override'' zellijRecipe
+      && lib.hasInfix ''targets = ["wasm32-wasip1"]'' zellijRecipe
+      && lib.hasInfix ''zellijWasmRustPlatform.buildRustPackage'' zellijRecipe
     ))
-    (assert' "GIVEN zellij overlay WHEN rust packages are built THEN clean sources exclude build artifacts" (
-      lib.hasInfix ''zellijNavSwitcherRoot = ../dotfiles/zellij/nav/wasm/switcher'' zellijOverlay
-      && lib.hasInfix ''src = cleanZellijSource zellijNavRoot ["target/" "wasm/"]'' zellijOverlay
-      && lib.hasInfix ''src = cleanZellijSource zellijNavSwitcherRoot ["target/"]'' zellijOverlay
+    (assert' "GIVEN the managed zellij recipe WHEN rust packages are built THEN clean sources exclude build artifacts" (
+      lib.hasInfix ''zellijNavSwitcherRoot = ./nav/wasm/switcher'' zellijRecipe
+      && lib.hasInfix ''src = cleanZellijSource zellijNavRoot ["target/" "wasm/"]'' zellijRecipe
+      && lib.hasInfix ''src = cleanZellijSource zellijNavSwitcherRoot ["target/"]'' zellijRecipe
     ))
-    (assert' "GIVEN zellij overlay WHEN wasm switcher links native dependencies THEN OpenSSL inputs are explicit" (
-      lib.hasInfix ''nativeBuildInputs = [prev.pkg-config]'' zellijOverlay
-      && lib.hasInfix ''OPENSSL_INCLUDE_DIR = "''${prev.openssl.dev}/include"'' zellijOverlay
-      && lib.hasInfix ''OPENSSL_LIB_DIR = "''${prev.openssl.out}/lib"'' zellijOverlay
-      && lib.hasInfix ''cargo build --offline --release --target wasm32-wasip1'' zellijOverlay
+    (assert' "GIVEN the managed zellij recipe WHEN wasm switcher links native dependencies THEN OpenSSL inputs are explicit" (
+      lib.hasInfix ''nativeBuildInputs = [pkgs.pkg-config]'' zellijRecipe
+      && lib.hasInfix ''OPENSSL_INCLUDE_DIR = "''${wasmOpenSSL.dev}/include"'' zellijRecipe
+      && lib.hasInfix ''OPENSSL_LIB_DIR = "''${wasmOpenSSL.out}/lib"'' zellijRecipe
+      && lib.hasInfix ''cargo build --offline --release --target wasm32-wasip1'' zellijRecipe
     ))
-    (assert' "GIVEN zellij plugin source WHEN packaging switcher THEN plugin contract matches zellij 0.45" (
+    (assert' "GIVEN zellij plugin source WHEN packaging WASM THEN plugin contract matches Zellij 0.46" (
       !(builtins.pathExists ../../dotfiles/zellij/plugins)
-      && lib.hasInfix ''zellij-tile = "0.45.1"'' navPluginCargo
+      && lib.hasInfix ''zellij-tile = "=0.46.0"'' navPluginCargo
+      && !(lib.hasInfix ''crate-type = ["cdylib"]'' navPluginCargo)
       && lib.hasInfix ''switch_session_with_focus'' navPluginRust
       && lib.hasInfix ''cli_pipe_output'' navPluginRust
       && !(lib.hasInfix ''FullHdAccess'' zellijModule)
-      && !(lib.hasInfix ''request_permission'' navPluginRust)
+      && lib.hasInfix ''PermissionType::RunCommands'' navPluginRust
+      && lib.hasInfix ''ReadApplicationState\n    ReadCliPipes\n    RunCommands'' zellijModule
     ))
     (assert' "zellij-navigation: fish auto-routes only plain project launches" (
       lib.hasInfix ''programs.fish.functions.zellij'' zellijModule
@@ -269,7 +315,7 @@ in {
       && lib.hasInfix ''zellij-nav auto-project'' zellijModule
       && lib.hasInfix ''ZELLIJ_NAV_SIDECAR_COMMAND'' zellijModule
       && lib.hasInfix ''if test $auto_status -eq 2'' zellijModule
-      && lib.hasInfix ''command ''${pkgs.zellij}/bin/zellij $argv'' zellijModule
+      && lib.hasInfix ''command ''${packages.zellij}/bin/zellij $argv'' zellijModule
     ))
     (assert' "zellij-navigation: docs are compact readme-owned principles" (
       !(builtins.pathExists ../../dotfiles/zellij/docs)

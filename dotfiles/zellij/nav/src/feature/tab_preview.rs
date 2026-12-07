@@ -70,11 +70,18 @@ struct Tile<'a> {
     top_frame: usize,
     bottom_frame: usize,
     title: &'a str,
+    selected: bool,
     viewport: Option<&'a [String]>,
     has_viewport: bool,
 }
 
-pub fn render(snapshot: TabSnapshot, label: &str, columns: usize, lines: usize) -> String {
+pub fn render(
+    snapshot: TabSnapshot,
+    label: &str,
+    columns: usize,
+    lines: usize,
+    selected: Option<u32>,
+) -> String {
     let mut output = String::from("\x1b[H\x1b[2J\x1b[1m");
     output.push_str(&styled_slice(label, 0, columns));
     output.push_str("\x1b[m\n");
@@ -126,6 +133,7 @@ pub fn render(snapshot: TabSnapshot, label: &str, columns: usize, lines: usize) 
                 top_frame,
                 bottom_frame,
                 title: &pane.title,
+                selected: !pane.is_plugin && selected == Some(pane.id),
                 viewport: snapshot.viewports.get(&pane.key()).map(Vec::as_slice),
                 has_viewport: pane.has_viewport(),
             }
@@ -177,7 +185,8 @@ impl Tile<'_> {
             }
             let width = inner_right - inner_left;
             if upper && !self.title.is_empty() && width > 4 {
-                let title = format!("─ {} ", self.title.escape_debug());
+                let marker = if self.selected { '›' } else { '─' };
+                let title = format!("{marker} {} ", self.title.escape_debug());
                 let _ = write!(row, "{}{}", title, "─".repeat(width));
                 row = styled_slice(&row, 0, width + self.left_frame);
             } else {
@@ -311,7 +320,7 @@ mod tests {
                 ("terminal_2".into(), vec!["RIGHT".into()]),
             ]),
         };
-        let screen = render(snapshot, "work", 24, 3);
+        let screen = render(snapshot, "work", 24, 3, None);
         assert!(screen.contains("LEFT       │RIGHT"));
         assert_eq!(screen.lines().count(), 3);
     }

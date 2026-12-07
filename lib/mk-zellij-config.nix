@@ -6,6 +6,7 @@
   fishPath ? "fish",
   pluginDir ? "~/.config/zellij/plugins",
   pickerPath ? null,
+  notifications ? null,
 }: let
   base = builtins.readFile ../dotfiles/zellij/config.kdl.base;
   metadataRoot = ../dotfiles/zellij;
@@ -13,8 +14,13 @@
   pickerModes =
     if pickerPath == null
     then []
-    else ["sessions" "tabs" "panes" "all"];
+    else ["sessions" "tabs" "panes" "all" "session-manager"];
   pickerCommand = mode: ''ZELLIJ_NAV_HELPER=1 ZELLIJ_NAV_PROTECTED_STRATEGY=plugin exec ~/.config/zellij/scripts/zellij-pane-picker --${mode}'';
+  agentPickerCommand = ''exec ~/.config/zellij/scripts/zellij-pane-picker --agents'';
+  agentPickerPath =
+    if pickerPath == null
+    then agentPickerCommand
+    else "export PATH=${pickerPath}:$PATH; ${agentPickerCommand}";
 
   collectPluginMetadata = path: let
     entries = builtins.readDir path;
@@ -38,6 +44,15 @@
 
   escapeKdlString = value:
     builtins.replaceStrings ["\\" "\""] ["\\\\" "\\\""] value;
+  notifierPlugin =
+    if notifications == null
+    then ""
+    else ''
+      "file:${escapeKdlString pluginDir}/zellij-nav-notifier.wasm" {
+          command "${escapeKdlString notifications.command}"
+          backend "${escapeKdlString notifications.backend}"
+          zellij "${escapeKdlString notifications.zellij}"
+      }'';
 
   pluginMetadata =
     map
@@ -78,6 +93,8 @@ in
       ''default_shell "fish"''
       "                # @ZELLIJ_FORGOT_PLUGIN_ENTRIES@"
       "file:~/.config/zellij/plugins"
+      agentPickerCommand
+      "    # @ZELLIJ_AGENT_NOTIFIER@"
     ]
     ++ map (mode: ''Run "sh" "-lc" "${pickerCommand mode}"'') pickerModes)
   ([
@@ -87,6 +104,8 @@ in
       ''default_shell "${fishPath}"''
       forgotPluginEntries
       "file:${pluginDir}"
+      agentPickerPath
+      notifierPlugin
     ]
     ++ map (mode: ''Run "/bin/sh" "-c" "PATH=${pickerPath}:$PATH ${pickerCommand mode}"'') pickerModes)
   base

@@ -32,7 +32,7 @@ in {
         "git-crypt"
         "gh"
       ]
-      && lib.hasInfix "pkgs.zellij" zellijHm
+      && lib.hasInfix "import ../dotfiles/zellij/packages.nix" zellijHm
       && !(lib.hasInfix "zellij" utilsHm)
     ))
     (assert' "docker tooling: Nix provides a Dockerfile LSP with lint support" (

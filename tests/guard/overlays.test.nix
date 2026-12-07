@@ -42,7 +42,6 @@ in {
         "python-lsp.overlay.nix"
         "terraform.overlay.nix"
         "wayland-ime.overlay.nix"
-        "zellij.overlay.nix"
       ]
       && builtins.length collected == builtins.length overlayNames
     ))

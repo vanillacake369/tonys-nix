@@ -6,6 +6,19 @@ keybinds clear-defaults=true {
     locked {
         bind "Ctrl g" { SwitchToMode "normal"; }
     }
+    // Dedicated prefix for agent shortcuts, using Zellij's unused tmux mode.
+    tmux {
+        bind "n" { SwitchToMode "normal"; GoToNextAttention; }
+        bind "s" {
+            SwitchToMode "normal"
+            MessagePlugin "nav-agents" {
+                name "zellij-nav-agent-picker"
+                launch_new true
+                floating true
+                title "Agents launcher"
+            }
+        }
+    }
     pane {
         bind "left" { MoveFocus "left"; }
         bind "down" { MoveFocus "down"; }
@@ -214,6 +227,7 @@ keybinds clear-defaults=true {
             }
             SwitchToMode "normal"
         }
+        bind "Alt a" { SwitchToMode "tmux"; }
         bind "Alt /" {
             LaunchOrFocusPlugin "file:~/.config/zellij/plugins/zellij-forgot.wasm" {
                 floating true
@@ -225,6 +239,8 @@ keybinds clear-defaults=true {
                 "Search / Pane picker" "Alt P"
                 "Search / Tab picker" "Alt T"
                 "Search / Session picker" "Alt S"
+                "AGENTS / Dashboard" "Alt+a → s"
+                "AGENTS / Next alert" "Alt+a → n"
                 # @ZELLIJ_FORGOT_PLUGIN_ENTRIES@
                 "Mode / Pane mode" "Alt p"
                 "Mode / Tab mode" "Alt t"
@@ -346,22 +362,35 @@ keybinds clear-defaults=true {
     }
 }
 
-// session manager 
-// inbox 비활성화
 attention {
-    enabled false
+    enabled true
+    host_status false
+    startup_card "never"
+    track_commands false
+    idle_rule "watched"
+    notification_details false
+    desktop_notifications {
+        needs_you false
+        failed false
+        done false
+    }
 }
 
 // Plugin aliases - can be used to change the implementation of Zellij
 // changing these requires a restart to take effect
 plugins {
     about location="zellij:about"
+    nav-agents location="file:~/.config/zellij/plugins/zellij-nav-switcher.wasm" {
+        picker_command "exec ~/.config/zellij/scripts/zellij-pane-picker --agents"
+    }
     configuration location="zellij:configuration"
     filepicker location="zellij:strider" {
         cwd "/"
     }
     plugin-manager location="zellij:plugin-manager"
-    session-manager location="zellij:session-manager"
+    session-manager location="zellij:session-manager" {
+        sessions_only true
+    }
     strider location="zellij:strider"
     welcome-screen location="zellij:session-manager" {
         welcome_screen true
@@ -372,6 +401,7 @@ plugins {
 // eg. "file:/path/to/my-plugin.wasm"
 // eg. "https://example.com/my-plugin.wasm"
 load_plugins {
+    # @ZELLIJ_AGENT_NOTIFIER@
 }
 
 // Use a simplified UI without special fonts (arrow glyphs)
@@ -648,10 +678,22 @@ scroll_mode_sync false
  
 // Whether to show tips on startup
 // Default: true
-// 
 show_startup_tips false
  
 // Whether to show release notes on first version run
 // Default: true
 // 
 // show_release_notes false
+show_release_notes false
+
+// Whether to show desktop setup on startup
+// Default: true
+show_setup_screen false
+
+// Whether to do when Zellij receives a SIGTERM, SIGINT, SIGQUIT or SIGHUP
+// eg. when terminal window with an active Zellij session is closed
+// (Requires restart)
+// Options:
+//   - detach (Default)
+//   - quit
+on_force_close "detach"

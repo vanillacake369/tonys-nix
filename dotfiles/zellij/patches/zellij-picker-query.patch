@@ -1,0 +1,400 @@
+diff --git a/src/commands.rs b/src/commands.rs
+index 5029c9b..a0366c0 100644
+--- a/src/commands.rs
++++ b/src/commands.rs
+@@ -550,6 +550,14 @@ pub(crate) fn send_action_to_session(
+             },
+         }
+     }
++    #[cfg(unix)]
++    if std::env::var_os("ZELLIJ_NAV_PICKER_EXACT").is_some() {
++        if let Some(session) = requested_session_name.as_deref().filter(|name| zellij_utils::nav_query::exact_session(name).is_some()) {
++            attach_with_cli_client(cli_action, session, config);
++        }
++        eprintln!("The requested Zellij session is unavailable.");
++        process::exit(1);
++    }
+     match get_active_session() {
+         ActiveSession::None => {
+             eprintln!("There is no active session!");
+@@ -600,6 +608,16 @@ pub(crate) fn subscribe_to_session(
+     requested_session_name: Option<String>,
+     _config: Option<Config>,
+ ) {
++    #[cfg(unix)]
++    if std::env::var_os("ZELLIJ_NAV_PICKER_EXACT").is_some() {
++        if let Some(session) = requested_session_name.as_deref().filter(|name| zellij_utils::nav_query::exact_session(name).is_some()) {
++            let os_input = get_os_input(zellij_client::os_input_output::get_cli_client_os_input);
++            zellij_client::cli_client::start_subscribe_client(Box::new(os_input), session, subscribe_cli);
++            return;
++        }
++        eprintln!("The requested Zellij session is unavailable.");
++        process::exit(1);
++    }
+     let session_name = match get_active_session() {
+         ActiveSession::None => {
+             eprintln!("There is no active session!");
+diff --git a/src/lib.rs b/src/lib.rs
+index f22c84a..2519cd0 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -308,6 +308,21 @@ fn main() {
+         reverse,
+     })) = opts.command
+     {
++        #[cfg(unix)]
++        if no_formatting && !short && !reverse {
++            if let Ok(mode) = std::env::var("ZELLIJ_NAV_PICKER_QUERY") {
++                if matches!(mode.as_str(), "sessions" | "tabs" | "panes" | "agents" | "all") {
++                    match zellij_utils::nav_query::batch(&mode) {
++                        Ok(result) => println!("{result}"),
++                        Err(error) => {
++                            eprintln!("Could not query Zellij picker endpoints: {error}");
++                            std::process::exit(1);
++                        },
++                    }
++                    return;
++                }
++            }
++        }
+         commands::list_sessions(no_formatting, short, reverse);
+     } else if let Some(Command::Sessions(Sessions::ListAliases)) = opts.command {
+         commands::list_aliases(opts);
+diff --git a/zellij-client/src/cli_client.rs b/zellij-client/src/cli_client.rs
+index fd80b31..a093eaa 100644
+--- a/zellij-client/src/cli_client.rs
++++ b/zellij-client/src/cli_client.rs
+@@ -17,6 +17,22 @@ use zellij_utils::{
+     prompt::{self, ChoiceItem, PromptElement},
+ };
+
++fn connect_cli_endpoint(os_input: &dyn ClientOsApi, path: &std::path::Path) -> io::Result<()> {
++    #[cfg(unix)]
++    if let Ok(expected) = std::env::var("ZELLIJ_NAV_PREVIEW_INSTANCE") {
++        let check = || {
++            if zellij_utils::nav_query::socket_instance(path).as_deref() != Some(expected.as_str()) {
++                return Err(io::Error::other("The selected session was replaced. Refresh the picker."));
++            }
++            Ok(())
++        };
++        check()?;
++        os_input.connect_to_server(path)?;
++        return check();
++    }
++    os_input.connect_to_server(path)
++}
++
+ pub fn start_cli_client(
+     mut os_input: Box<dyn ClientOsApi>,
+     session_name: &str,
+@@ -30,7 +46,7 @@ pub fn start_cli_client(
+             .unwrap_or_else(|| sock_dir.join(session_name))
+     };
+     crate::check_ipc_pipe_length(&zellij_ipc_pipe);
+-    if let Err(e) = os_input.connect_to_server(&*zellij_ipc_pipe) {
++    if let Err(e) = connect_cli_endpoint(os_input.as_ref(), &zellij_ipc_pipe) {
+         eprintln!("{}", crate::connect_error_message(e));
+         process::exit(1);
+     }
+@@ -819,7 +835,7 @@ pub fn start_subscribe_client(
+             .unwrap_or_else(|| sock_dir.join(session_name))
+     };
+     crate::check_ipc_pipe_length(&zellij_ipc_pipe);
+-    if let Err(e) = os_input.connect_to_server(&*zellij_ipc_pipe) {
++    if let Err(e) = connect_cli_endpoint(os_input.as_ref(), &zellij_ipc_pipe) {
+         eprintln!("{}", crate::connect_error_message(e));
+         process::exit(1);
+     }
+diff --git a/zellij-utils/src/ipc.rs b/zellij-utils/src/ipc.rs
+index b2d6a20..8e140fb 100644
+--- a/zellij-utils/src/ipc.rs
++++ b/zellij-utils/src/ipc.rs
+@@ -567,6 +567,19 @@ where
+ // Protobuf wire format utilities
+ fn read_protobuf_message<T: Message + Default>(
+     reader: &mut impl Read,
++) -> std::result::Result<T, IpcReceiveError> {
++    read_protobuf_message_bounded(reader, usize::MAX)
++}
++
++#[cfg(unix)]
++pub(crate) fn read_picker_response(reader: &mut impl Read) -> Option<ServerToClientMsg> {
++    let response: ProtoServerToClientMsg = read_protobuf_message_bounded(reader, 8 * 1024 * 1024).ok()?;
++    response.try_into().ok()
++}
++
++fn read_protobuf_message_bounded<T: Message + Default>(
++    reader: &mut impl Read,
++    limit: usize,
+ ) -> std::result::Result<T, IpcReceiveError> {
+     // Read length-prefixed protobuf message
+     let mut len_bytes = [0u8; 4];
+@@ -574,6 +587,9 @@ fn read_protobuf_message<T: Message + Default>(
+         .read_exact(&mut len_bytes)
+         .map_err(|_| IpcReceiveError::Disconnected)?;
+     let len = u32::from_le_bytes(len_bytes) as usize;
++    if len > limit {
++        return Err(IpcReceiveError::Undecodable);
++    }
+
+     let mut buf = vec![0u8; len];
+     reader
+diff --git a/zellij-utils/src/lib.rs b/zellij-utils/src/lib.rs
+index 792e0da..a5d70cb 100644
+--- a/zellij-utils/src/lib.rs
++++ b/zellij-utils/src/lib.rs
+@@ -55,6 +55,8 @@ pub mod session_index;
+ pub mod session_link;
+ #[cfg(not(target_family = "wasm"))]
+ pub mod sessions;
++#[cfg(unix)]
++pub mod nav_query;
+ #[cfg(all(not(target_family = "wasm"), feature = "web_server_capability"))]
+ pub mod web_authentication_tokens;
+ #[cfg(all(not(target_family = "wasm"), feature = "web_server_capability"))]
+diff --git a/zellij-utils/src/nav_query.rs b/zellij-utils/src/nav_query.rs
+new file mode 100644
+index 0000000..78c64d4
+--- /dev/null
++++ b/zellij-utils/src/nav_query.rs
+@@ -0,0 +1,240 @@
++// Compiled into the pinned Zellij binary so the picker uses its native IPC types
++// and session index. One unresponsive socket cannot block discovery.
++use crate::{
++    consts::{is_app_socket_name, is_ipc_socket, ZELLIJ_SOCK_DIR},
++    input::actions::Action,
++    ipc::{read_picker_response, ClientToServerMsg, IpcSenderWithContext, ServerToClientMsg},
++    session_index,
++};
++use interprocess::{
++    local_socket::{prelude::*, ConnectOptions, GenericFilePath, Stream},
++    ConnectWaitMode, TryClone,
++};
++use serde_json::{json, Value};
++use std::{
++    fs,
++    io::{self, BufReader, Read},
++    os::unix::fs::MetadataExt,
++    path::{Path, PathBuf},
++    sync::atomic::{AtomicUsize, Ordering},
++    thread,
++    time::{Duration, Instant},
++};
++
++const REQUEST_LIMIT: Duration = Duration::from_millis(150);
++
++pub fn batch(mode: &str) -> io::Result<Value> {
++    let started = Instant::now();
++    let names = session_index::session_names_by_id();
++    let files = match fs::read_dir(&*ZELLIJ_SOCK_DIR) {
++        Ok(files) => files,
++        Err(error) if error.kind() == io::ErrorKind::NotFound => {
++            return Ok(json!({"version": 1, "sessions": [], "unavailable": 0}));
++        }
++        Err(error) => return Err(error),
++    };
++    let mut endpoints = Vec::new();
++    let mut unavailable = 0;
++    for file in files {
++        let Ok(file) = file else {
++            unavailable += 1;
++            continue;
++        };
++        let Ok(file_type) = file.file_type() else {
++            unavailable += 1;
++            continue;
++        };
++        if !is_ipc_socket(&file_type) {
++            continue;
++        }
++        let Ok(id) = file.file_name().into_string() else {
++            unavailable += 1;
++            continue;
++        };
++        if is_app_socket_name(&id) {
++            continue;
++        }
++        let name = names.get(&id).unwrap_or(&id);
++        // The picker transport uses tab-separated fields and "-" as its empty sentinel.
++        if name == "-" || name.chars().any(char::is_control) {
++            unavailable += 1;
++        } else {
++            let created = file
++                .metadata()
++                .and_then(|metadata| metadata.created().or_else(|_| metadata.modified()))
++                .ok();
++            endpoints.push((name.to_owned(), file.path(), created));
++        }
++    }
++    endpoints.sort_by(|a, b| a.0.cmp(&b.0));
++    let mut duplicates = std::collections::HashSet::new();
++    for pair in endpoints.windows(2) {
++        if pair[0].0 == pair[1].0 {
++            duplicates.insert(pair[0].0.clone());
++        }
++    }
++    unavailable += duplicates.len();
++    endpoints.retain(|(name, _, _)| !duplicates.contains(name));
++    endpoints.sort_by_key(|(_, _, created)| *created);
++    let limit = if mode == "all" && endpoints.len() > 8 {
++        550
++    } else {
++        450
++    };
++    let deadline = started + Duration::from_millis(limit);
++    let next = AtomicUsize::new(0);
++    let mut results = thread::scope(|scope| {
++        let workers: Vec<_> = (0..endpoints.len().min(4))
++            .map(|_| {
++                scope.spawn(|| {
++                    let mut rows = Vec::new();
++                    loop {
++                        let index = next.fetch_add(1, Ordering::Relaxed);
++                        let Some((name, path, _)) = endpoints.get(index) else {
++                            break;
++                        };
++                        let (row, incomplete) = snapshot(name, path, mode, deadline);
++                        rows.push((index, row, incomplete));
++                    }
++                    rows
++                })
++            })
++            .collect();
++        workers
++            .into_iter()
++            .flat_map(|worker| worker.join().unwrap())
++            .collect::<Vec<_>>()
++    });
++    results.sort_by_key(|(index, _, _)| *index);
++    unavailable += results
++        .iter()
++        .filter(|(_, _, incomplete)| *incomplete)
++        .count();
++    let rows: Vec<_> = results.into_iter().filter_map(|(_, row, _)| row).collect();
++    Ok(json!({"version": 1, "sessions": rows, "unavailable": unavailable}))
++}
++
++fn snapshot(name: &str, path: &Path, mode: &str, deadline: Instant) -> (Option<Value>, bool) {
++    let Some(instance) = socket_instance(path) else {
++        return (None, true);
++    };
++    let deadline = deadline.min(Instant::now() + REQUEST_LIMIT);
++    let wants_tabs = matches!(mode, "tabs" | "all");
++    let wants_panes = matches!(mode, "panes" | "all" | "agents");
++    let tabs = if wants_tabs {
++        let action = Action::ListTabs {
++            show_state: false,
++            show_dimensions: false,
++            show_panes: false,
++            show_layout: false,
++            show_all: false,
++            output_json: true,
++        };
++        request(path, Some(action), deadline)
++    } else {
++        None
++    };
++    let panes = if wants_panes {
++        let action = Action::ListPanes {
++            show_tab: false,
++            show_command: false,
++            show_state: false,
++            show_geometry: false,
++            show_all: true,
++            output_json: true,
++        };
++        request(path, Some(action), deadline)
++    } else {
++        None
++    };
++    let missing_view = (wants_tabs && tabs.is_none()) || (wants_panes && panes.is_none());
++    let available = if wants_tabs || wants_panes {
++        tabs.is_some() || panes.is_some()
++    } else {
++        request(path, None, deadline).is_some()
++    };
++    if socket_instance(path).as_deref() != Some(instance.as_str()) {
++        return (None, true);
++    }
++    let row = available
++        .then(|| json!({"name": name, "tabs": tabs, "panes": panes, "instance": instance}));
++    (row, !available || missing_view)
++}
++
++fn request(path: &Path, action: Option<Action>, deadline: Instant) -> Option<Value> {
++    let timeout = deadline.checked_duration_since(Instant::now())?;
++    let stream = ConnectOptions::new()
++        .name(path.to_fs_name::<GenericFilePath>().ok()?)
++        .wait_mode(ConnectWaitMode::Timeout(timeout))
++        .connect_sync()
++        .ok()?;
++    stream
++        .set_send_timeout(Some(deadline.checked_duration_since(Instant::now())?))
++        .ok()?;
++    let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(stream.try_clone().ok()?);
++    let mut receiver = BufReader::new(DeadlineReader { stream, deadline });
++    let probing = action.is_none();
++    let message = action.map_or(ClientToServerMsg::ConnStatus, |action| {
++        ClientToServerMsg::Action {
++            action,
++            terminal_id: None,
++            client_id: None,
++            is_cli_client: true,
++        }
++    });
++    sender.send_client_msg(message).ok()?;
++    loop {
++        if Instant::now() >= deadline {
++            return None;
++        }
++        match read_picker_response(&mut receiver)? {
++            ServerToClientMsg::Log { lines } if !probing => {
++                return serde_json::from_str::<Vec<Value>>(&lines.join("\n"))
++                    .ok()
++                    .map(Value::Array);
++            }
++            ServerToClientMsg::Connected if probing => return Some(Value::Null),
++            ServerToClientMsg::Exit { .. } | ServerToClientMsg::LogError { .. } => return None,
++            _ => {}
++        }
++    }
++}
++
++struct DeadlineReader {
++    stream: Stream,
++    deadline: Instant,
++}
++
++impl Read for DeadlineReader {
++    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
++        let timeout = self
++            .deadline
++            .checked_duration_since(Instant::now())
++            .ok_or(io::ErrorKind::TimedOut)?;
++        self.stream.set_recv_timeout(Some(timeout))?;
++        self.stream.read(buffer)
++    }
++}
++
++/// Fingerprint the bound socket so a preview can reject a replaced endpoint.
++pub fn socket_instance(path: &Path) -> Option<String> {
++    let socket = fs::symlink_metadata(path).ok()?;
++    is_ipc_socket(&socket.file_type()).then(|| {
++        format!(
++            "{:x}-{:x}-{:x}-{:x}",
++            socket.dev(),
++            socket.ino(),
++            socket.ctime(),
++            socket.ctime_nsec()
++        )
++    })
++}
++
++pub fn exact_session(name: &str) -> Option<PathBuf> {
++    crate::sessions::validate_session_name(name).ok()?;
++    let path = crate::sessions::resolve_session_socket_path(name).or_else(|| {
++        (crate::sessions::display_name_for_session_id(name) == name)
++            .then(|| ZELLIJ_SOCK_DIR.join(name))
++    })?;
++    is_ipc_socket(&fs::symlink_metadata(&path).ok()?.file_type()).then_some(path)
++}

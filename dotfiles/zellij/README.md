@@ -67,6 +67,90 @@ background 생성한다. 이미 실행 중인 session은 그대로 두고, attac
 - Persistent status/layout 경로에서는 Zellij CLI를 반복 호출하지 않는다. navigation
   command는 사용자의 명시적 key action에 의해 실행된다.
 
+## AGENTS와 완료 알림
+
+`just apply home` 이후 시작한 Zellij 세션에서 `Alt+a`를 누르면 상태 표시줄에
+`AGENT`가 표시된다. 이어서 `s`를 누르면 실행 중인 세션의 에이전트를 검색하고
+미리 볼 수 있다. `j/k`로 행을 옮기고 `/`로 검색하고 `Tab`으로 미리보기를 토글한다.
+`Ctrl+r`로 목록을 새로고침하면 검색어와 계속 선택할 수 있는 행을 유지한다.
+`Enter`는 현재 세션의 pane을 열고 `Esc`는 원래 화면으로 돌아간다. 다른 세션을
+열려면 `Alt+s → w`로 세션을 선택한 뒤 AGENTS를 다시 연다. 팔레트의
+`Session Manager`도 같은 목록을 연다. compact bar의 `!N`은 현재 세션에서
+입력 대기 또는 실패 상태인 pane 수를 표시한다.
+
+관리되는 Zellij로 새로 시작한 세션은 완료·입력 대기·실패를 보고한
+백그라운드 에이전트에 OS 배너를 보낸다. 같은 출력 묶음에서 완료 상태가
+대기 상태로 바뀌어도 완료 신호를 전달한다.
+배너에는 에이전트 이름, 상태, AGENTS에서 쓰는 작업 제목과 세션·pane 번호가
+표시된다. 제목이 비어 있으면 해당 에이전트의 마지막 작업 제목이나 pane 이름을
+사용한다. 작업 제목을 확인할 수 없으면 `—`를 표시한다. macOS에서 배너를
+클릭하면 현재 포커스된 WezTerm pane의 Zellij 클라이언트가 알림의 실행 중인
+세션으로 이동한다. `Alt+a → n`은 다음 확인 대상 pane을 열고 `Alt+a → s`는
+에이전트를 찾고 미리 본다.
+
+1. 적용 전에 열어 둔 WezTerm의 Zellij는 같은 pane에서 `Alt+s → d`로 분리한
+   뒤 `~/.config/zellij/scripts/zellij attach '기존-세션-이름'`으로 다시 연결한다.
+2. 그 세션에서 `~/.config/zellij/scripts/zellij-nav agent-notify test`를 실행한다.
+   다른 macOS 앱에 있다가 배너를 클릭하면 기존 WezTerm으로 돌아간다.
+3. 이미 사용 중인 세션이 둘이면 첫 세션에서 테스트를 보낸 뒤 `Alt+s → w`로
+   두 번째 세션을 열고 배너를 클릭한다. 같은 WezTerm pane에서 첫 세션이 보여야 한다.
+
+현재 WezTerm pane이 일반 셸이거나 대상 세션이 종료된 경우 그 화면을 유지한다.
+macOS 시스템 설정에서 `terminal-notifier` 알림을 허용한다. Linux의 데스크톱
+알림은 로컬 알림 서비스를 사용한다. 이전 세대에서 띄운 배너와 이미 시작된
+이전 세대의 자동 알림 플러그인은 각각 로드 당시의 클릭 동작과 실행 경로를 사용한다.
+위 절차의 수동 테스트는 기존 세션을 재사용하며, 새로 시작한 서버의 자동 알림은
+Home Manager가 관리하는 경로에서 최신 명령을 실행한다.
+
+### Codex 훅을 쓰는 경우
+
+Codex 완료 배너는 사용자 턴 종료 훅으로 받을 수 있다. 이 훅을 등록했다면 완료
+배너가 겹치지 않도록 새 세션을 `ZELLIJ_NAV_CODEX_NOTIFY=hook zellij -s notify-work`로
+시작한다. Codex의 입력 대기와 실패, 다른 에이전트의 상태는 native 보고를 사용한다.
+
+Codex의 사용자 설정 `config.toml`에 다음 항목을 추가한다. 기존 `notify`가 있으면
+기존 동작과 함께 두 명령을 호출하는 래퍼를 사용한다. 예시의 절대경로는
+`command -v zellij-nav`의 출력으로 바꾼다.
+
+```toml
+notify = ["/absolute/path/zellij-nav", "agent-notify", "codex"]
+```
+
+같은 설정 디렉터리의 `hooks.json`에서 기존 훅과 함께 다음 항목을 등록한다.
+Codex를 다시 열고 `/hooks`로 사용자 훅을 확인 및 승인한 다음, 응답이 돌아오는
+작은 요청을 보낸다. 공유 daemon을 쓰는 환경에서는 이번 확인을
+`codex --no-daemon`으로 실행한다. 사용 중인 Agent Harness가 설정을 관리하면
+같은 두 항목을 Harness의 Codex 설정 소스에 추가한다.
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/zellij-nav agent-notify codex-prompt",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+기본 배너는 에이전트가 터미널에 쓰는 OSC 7501 상태를 사용한다. 클라이언트가
+분리돼 있어도 세션의 백그라운드 플러그인이 pane 전체의 `Done`, `Blocked`,
+`Error` 상태 변경을 받아 전달한다. 음소거·읽음·중복 상태와 내부 하위 작업 보고는
+건너뛴다. 작업 제목만 전달하며 프롬프트와 답변 본문은 사용하지 않는다.
+Zellij 0.46.0이 `Done → Idle`을 한 번에 처리하거나 벨을 우선 표시하면 완료
+이벤트가 생략될 수 있다. 위 Codex 훅은 사용자 턴 ID로 이 경우를 보완한다.
+훅 알림은 제목 없이도 해당 Zellij 세션으로 연결할 수 있다. 기본 배너에는 사용 중인
+에이전트 빌드의 OSC 7501 상태 전송이 필요하다.
+[Zellij Inbox](https://zellij.dev/documentation/inbox.html) ·
+[Codex hooks](https://developers.openai.com/codex/hooks)
+
 ## Verification
 
 주요 guardrail은 Rust unit tests, shell hook tests, generated Zellij config Nix

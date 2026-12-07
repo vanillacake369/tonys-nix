@@ -1,3 +1,4 @@
+pub mod agent_status;
 pub mod context_toggle;
 pub mod diagnose;
 pub mod helper;

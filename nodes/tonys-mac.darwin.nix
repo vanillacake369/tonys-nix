@@ -38,6 +38,7 @@ in {
     ];
     casks = [
       "brave-browser"
+      "claude-code"
       "karabiner-elements"
       "middleclick"
       "monitorcontrol"

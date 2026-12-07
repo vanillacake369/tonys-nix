@@ -74,14 +74,14 @@ pub(super) fn with_wezterm_socket(command: &mut Command) {
 }
 
 #[cfg(unix)]
-fn is_socket(path: impl AsRef<Path>) -> bool {
+pub(super) fn is_socket(path: impl AsRef<Path>) -> bool {
     fs::metadata(path)
         .map(|metadata| metadata.file_type().is_socket())
         .unwrap_or(false)
 }
 
 #[cfg(not(unix))]
-fn is_socket(_path: impl AsRef<Path>) -> bool {
+pub(super) fn is_socket(_path: impl AsRef<Path>) -> bool {
     false
 }
 

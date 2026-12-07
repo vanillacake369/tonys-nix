@@ -1,14 +1,21 @@
+use super::agent_status::{AgentStatus, State};
 use super::tab_preview::{self, TabSnapshot};
 use crate::domain::{Target, TargetKind};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 pub trait PickerPort: Sync {
     fn current_session(&self) -> Option<String>;
-    fn session_snapshot(&self, deadline: Instant) -> Result<SessionSnapshot, String>;
+    fn session_snapshot(
+        &self,
+        mode: &PickerMode,
+        deadline: Instant,
+    ) -> Result<SessionSnapshot, String>;
     fn query_picker_view(
         &self,
         session: &str,
@@ -24,21 +31,44 @@ pub trait PickerPort: Sync {
     fn select_candidate(
         &self,
         candidates: &str,
-        preview_command: &str,
+        preview_command: Option<&str>,
         header: &str,
     ) -> Result<Option<String>, String>;
+    fn select_agent(
+        &self,
+        candidates: &str,
+        preview_command: &str,
+        header: &str,
+        query: Option<&str>,
+        preferred: Option<&str>,
+    ) -> Result<Option<AgentChoice>, String>;
+    fn picker_branch(&self, cwd: &str) -> Option<String>;
     fn show_picker_loading(&self, message: &str);
     fn show_picker_notice(&self, message: &str);
     fn navigate(&self, target_json: &str) -> u8;
+    fn open_agent(&self, session: &str, tab_id: u32, pane_id: u32) -> Result<(), String>;
     fn current_pane_is_floating(&self) -> bool;
     fn close_helper(&self, session: &str, pane_id: &str) -> u8;
     fn log(&self, message: &str);
+}
+
+pub enum AgentChoice {
+    Open(String),
+    Refresh { query: String, row: Option<String> },
 }
 
 pub struct SessionSnapshot {
     pub active: Vec<String>,
     pub current: Option<String>,
     pub unavailable: usize,
+    pub views: Option<HashMap<String, SessionViews>>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct SessionViews {
+    pub instance: Option<String>,
+    pub tabs: Option<Vec<Value>>,
+    pub panes: Option<Vec<Value>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,6 +83,7 @@ pub enum PickerMode {
     Sessions,
     Tabs,
     Panes,
+    Agents,
     All,
 }
 
@@ -68,12 +99,14 @@ struct Candidate {
     title: String,
     command: String,
     cwd: String,
+    agent: Option<AgentStatus>,
 }
 
 struct CandidateList {
     rows: Vec<Candidate>,
     origin: Option<String>,
     unavailable: usize,
+    instances: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +135,7 @@ fn collect_candidates(port: &impl PickerPort, mode: &PickerMode) -> Result<Candi
         },
         origin: None,
         unavailable: 0,
+        instances: HashMap::new(),
     };
     if *mode == PickerMode::Commands {
         return Ok(list);
@@ -110,7 +144,14 @@ fn collect_candidates(port: &impl PickerPort, mode: &PickerMode) -> Result<Candi
     let started = Instant::now();
     let deadline = started + Duration::from_millis(500);
     let mut sessions = port
-        .session_snapshot(deadline)
+        .session_snapshot(
+            mode,
+            if *mode == PickerMode::All {
+                started + Duration::from_millis(600)
+            } else {
+                deadline
+            },
+        )
         .map_err(|error| format!("Could not list sessions. {error}"))?;
     let from_env = port.env_var("ZELLIJ_SESSION_NAME");
     if matches!((&sessions.current, &from_env), (Some(current), Some(env)) if current != env) {
@@ -140,7 +181,27 @@ fn collect_candidates(port: &impl PickerPort, mode: &PickerMode) -> Result<Candi
     } else {
         deadline
     };
-    for (index, view, result) in collect_views(port, &sessions.active, mode.views(), deadline) {
+    let results = if let Some(mut cached) = sessions.views.take() {
+        let mut results = Vec::new();
+        for (index, name) in sessions.active.iter().enumerate() {
+            let Some(views) = cached.remove(name) else {
+                continue;
+            };
+            if let Some(instance) = views.instance {
+                list.instances.insert(name.clone(), instance);
+            }
+            if let Some(tabs) = views.tabs {
+                results.push((index, PickerView::Tabs, Ok(tabs)));
+            }
+            if let Some(panes) = views.panes {
+                results.push((index, PickerView::Panes, Ok(panes)));
+            }
+        }
+        results
+    } else {
+        collect_views(port, &sessions.active, mode.views(), deadline)
+    };
+    for (index, view, result) in results {
         let session = &sessions.active[index];
         match result {
             Ok(entries) if view == PickerView::Tabs => {
@@ -152,6 +213,7 @@ fn collect_candidates(port: &impl PickerPort, mode: &PickerMode) -> Result<Candi
                 own_pane
                     .as_deref()
                     .filter(|_| Some(session) == list.origin.as_ref()),
+                *mode == PickerMode::Agents,
             )),
             Err(error) => {
                 unavailable[index] = true;
@@ -166,6 +228,10 @@ fn collect_candidates(port: &impl PickerPort, mode: &PickerMode) -> Result<Candi
         sessions.unavailable + unavailable.into_iter().filter(|failed| *failed).count();
     list.rows.extend(tabs);
     list.rows.extend(panes);
+    if *mode == PickerMode::Agents {
+        list.rows
+            .sort_by_key(|row| row.agent.as_ref().map(|agent| agent.state));
+    }
     disambiguate_labels(&mut list.rows);
     Ok(list)
 }
@@ -310,11 +376,14 @@ pub fn preview(
 ) -> String {
     match kind {
         "command" => command_preview(command_id, label),
-        "pane" | "tab" | "session" if session.is_empty() || session == "-" => {
+        "pane" | "tab" | "agent-tab" | "session" if session.is_empty() || session == "-" => {
             preview_error("No session is associated with this candidate.")
         }
         "session" => format!("Session\n{}\n", session.escape_debug()),
-        "tab" => tab_picker_preview(port, session, tab_id, label),
+        "tab" => tab_picker_preview(port, session, tab_id, label, None),
+        "agent-tab" => {
+            tab_picker_preview(port, session, tab_id, label, Some((pane_id, command_id)))
+        }
         "pane" => pane_preview(port, session, tab_id, pane_id),
         "" => preview_error("Unsupported candidate type: unknown"),
         other => preview_error(&format!("Unsupported candidate type: {other}")),
@@ -322,6 +391,10 @@ pub fn preview(
 }
 
 pub fn run(port: &impl PickerPort, mode: &str, preview_program: &str) -> Result<u8, String> {
+    if mode == "--agents" {
+        // The launching plugin manages the life of this helper.
+        return run_inner(port, mode, preview_program);
+    }
     let helper_session = helper_session(port);
     let status = run_inner(port, mode, preview_program);
     // NOTE: fzf preview child도 helper env를 상속한다. picker 본체가 끝난 뒤에만
@@ -335,6 +408,7 @@ fn run_inner(port: &impl PickerPort, mode: &str, preview_program: &str) -> Resul
     match picker_mode {
         PickerMode::Tabs => port.show_picker_loading("Loading tabs…"),
         PickerMode::Panes => port.show_picker_loading("Loading panes…"),
+        PickerMode::Agents => port.show_picker_loading("Loading agent status…"),
         PickerMode::All => port.show_picker_loading("Loading sessions, tabs and panes…"),
         PickerMode::Commands | PickerMode::Sessions => {}
     }
@@ -346,6 +420,9 @@ fn run_inner(port: &impl PickerPort, mode: &str, preview_program: &str) -> Resul
             return Ok(1);
         }
     };
+    if picker_mode == PickerMode::Agents {
+        return run_agent_dashboard(port, list, preview_program);
+    }
     if list.rows.is_empty() && list.unavailable == 0 {
         let message = match picker_mode {
             PickerMode::Tabs => "No tabs available.",
@@ -355,12 +432,17 @@ fn run_inner(port: &impl PickerPort, mode: &str, preview_program: &str) -> Resul
         port.show_picker_notice(message);
         return Ok(0);
     }
-    let input = list.to_tsv();
+    let input = list
+        .rows
+        .iter()
+        .map(|row| format!("{}\t{}\n", row.to_tsv(), list.instance(row)))
+        .collect::<String>();
     let preview_command = format!(
-        "{} --render-preview {{2}} {{s3}} {{4}} {{5}} {{6}} {{s8}}",
+        "ZELLIJ_NAV_PREVIEW_INSTANCE={{11}} {} --render-preview {{2}} {{s3}} {{4}} {{5}} {{6}} {{s8}}",
         shell_quote(preview_program)
     );
-    let Some(selection) = port.select_candidate(&input, &preview_command, &list.header())? else {
+    let Some(selection) = port.select_candidate(&input, Some(&preview_command), &list.header())?
+    else {
         port.log(&format!("picker cancelled mode={mode}"));
         return Ok(0);
     };
@@ -389,6 +471,125 @@ fn run_inner(port: &impl PickerPort, mode: &str, preview_program: &str) -> Resul
     Ok(0)
 }
 
+fn run_agent_dashboard(
+    port: &impl PickerPort,
+    mut list: CandidateList,
+    preview_program: &str,
+) -> Result<u8, String> {
+    let preview_command = format!(
+        "ZELLIJ_NAV_PREVIEW_INSTANCE={{14}} {} --render-preview agent-tab {{s6}} {{7}} {{8}} {{s13}} {{s3}}",
+        shell_quote(preview_program)
+    );
+    let mut query = None;
+    let mut preferred: Option<(String, String, String)> = None;
+    loop {
+        let rows = agent_rows(&list);
+        let mut input = agent_columns(["STATE", "AI", "SESSION", "TASK", "AGE"]);
+        input.push('\n');
+        for (row, _) in &rows {
+            input.push_str(row);
+            input.push('\n');
+        }
+        let preferred_row = preferred.as_ref().and_then(|(session, pane, instance)| {
+            rows.iter().find_map(|(line, row)| {
+                (row.session == *session && row.pane_id == *pane && list.instance(row) == instance)
+                    .then_some(line.as_str())
+            })
+        });
+        let selection = port.select_agent(
+            &input,
+            &preview_command,
+            &list.agent_header(),
+            query.as_deref(),
+            preferred_row,
+        )?;
+        match selection {
+            None => return Ok(0),
+            Some(AgentChoice::Refresh {
+                query: updated,
+                row,
+            }) => {
+                preferred = row
+                    .and_then(|row| rows.iter().find(|(line, _)| *line == row))
+                    .map(|(_, row)| {
+                        (
+                            row.session.clone(),
+                            row.pane_id.clone(),
+                            list.instance(row).to_owned(),
+                        )
+                    });
+                query = Some(updated);
+                match collect_candidates(port, &PickerMode::Agents) {
+                    Ok(updated) => list = updated,
+                    Err(error) => port.show_picker_notice(&error),
+                }
+            }
+            Some(AgentChoice::Open(selection)) => {
+                return open_agent_selection(port, &rows, &selection);
+            }
+        }
+    }
+}
+
+fn agent_rows(list: &CandidateList) -> Vec<(String, &Candidate)> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64);
+    let agents: Vec<_> = list
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let agent = row.agent.as_ref()?;
+            let task = text_field(agent.task(&row.title, &row.command).to_owned());
+            let key = agent_columns([
+                agent.state.table_label(),
+                agent.dashboard_name(),
+                &row.session,
+                &task,
+                "",
+            ]);
+            Some((row, agent, task, key))
+        })
+        .collect();
+    let mut counts = HashMap::new();
+    for (_, _, _, key) in &agents {
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    agents
+        .iter()
+        .map(|(row, agent, task, key)| {
+            (
+                format!(
+                    "{}\t{}",
+                    row.dashboard_row(agent, task, now_ms, counts[key] > 1),
+                    list.instance(row),
+                ),
+                *row,
+            )
+        })
+        .collect()
+}
+
+fn open_agent_selection(
+    port: &impl PickerPort,
+    rows: &[(String, &Candidate)],
+    selection: &str,
+) -> Result<u8, String> {
+    let Some((_, row)) = rows.iter().find(|(line, _)| line == selection) else {
+        port.show_picker_notice("Could not verify the selection. Reopen AGENTS to refresh.");
+        return Ok(1);
+    };
+    let (Ok(tab_id), Ok(pane_id)) = (row.tab_id.parse(), row.pane_id.parse()) else {
+        port.show_picker_notice("Could not verify the agent pane. Reopen AGENTS to refresh.");
+        return Ok(1);
+    };
+    if let Err(error) = port.open_agent(&row.session, tab_id, pane_id) {
+        port.show_picker_notice(&error);
+        return Ok(1);
+    }
+    Ok(0)
+}
+
 fn helper_session(port: &impl PickerPort) -> Option<String> {
     if port.env_var("ZELLIJ_NAV_HELPER").as_deref() == Some("1") {
         return port
@@ -411,12 +612,23 @@ fn close_helper(port: &impl PickerPort, session: Option<String>) {
 }
 
 impl PickerMode {
+    pub fn batch_name(&self) -> &'static str {
+        match self {
+            Self::Commands | Self::Sessions => "sessions",
+            Self::Tabs => "tabs",
+            Self::Panes => "panes",
+            Self::Agents => "agents",
+            Self::All => "all",
+        }
+    }
+
     fn from_arg(mode: &str) -> Self {
         match mode {
             "--commands" => Self::Commands,
             "--sessions" => Self::Sessions,
             "--tabs" => Self::Tabs,
             "--panes" => Self::Panes,
+            "--agents" => Self::Agents,
             _ => Self::All,
         }
     }
@@ -432,7 +644,7 @@ impl PickerMode {
     fn views(&self) -> &[PickerView] {
         match self {
             Self::Tabs => &[PickerView::Tabs],
-            Self::Panes => &[PickerView::Panes],
+            Self::Panes | Self::Agents => &[PickerView::Panes],
             Self::All => &[PickerView::Tabs, PickerView::Panes],
             _ => &[],
         }
@@ -440,18 +652,64 @@ impl PickerMode {
 }
 
 impl CandidateList {
+    fn instance(&self, row: &Candidate) -> &str {
+        self.instances.get(&row.session).map_or("-", String::as_str)
+    }
     fn to_tsv(&self) -> String {
         self.rows.iter().map(|row| row.to_tsv() + "\n").collect()
     }
 
     fn header(&self) -> String {
         let mut header = "Enter  Open   Ctrl+/  Preview   Esc  Close".to_string();
+        if self.rows.iter().any(|row| row.agent.is_some()) {
+            header.push_str("\nAgent status: last reported");
+        }
         if self.rows.iter().any(|row| {
             matches!(row.kind.as_str(), "tab" | "pane")
                 && Some(row.session.as_str()) != self.origin.as_deref()
         }) {
             header.push_str("\nTabs and panes in other sessions: preview only");
         }
+        self.append_unavailable(&mut header);
+        header
+    }
+
+    fn agent_header(&self) -> String {
+        let mut counts = [0; 6];
+        for agent in self.rows.iter().filter_map(|row| row.agent.as_ref()) {
+            let index = match agent.state {
+                State::Approval | State::Question | State::Login | State::Blocked => 0,
+                State::Done => 1,
+                State::Working => 2,
+                State::Idle => 3,
+                State::Error => 4,
+                State::Unknown => 5,
+            };
+            counts[index] += 1;
+        }
+        let [wait, done, run, idle, error, unknown] = counts;
+        let mut header = format!(
+            "AGENTS   {} total   ALL SESSIONS\n! {wait} Wait   ✓ {done} Done   ● {run} Run   ○ {idle} Idle",
+            self.rows.len()
+        );
+        if error > 0 {
+            header.push_str(&format!("   × {error} Err"));
+        }
+        if unknown > 0 {
+            header.push_str(&format!("   ? {unknown} Unknown"));
+        }
+        if self.rows.is_empty() {
+            header.push_str(if self.unavailable == 0 {
+                "\nNo agents found."
+            } else {
+                "\nNo agents found in available sessions."
+            });
+        }
+        self.append_unavailable(&mut header);
+        header
+    }
+
+    fn append_unavailable(&self, header: &mut String) {
         if self.unavailable > 0 {
             let unit = if self.unavailable == 1 {
                 "session"
@@ -460,7 +718,6 @@ impl CandidateList {
             };
             header.push_str(&format!("\n{} {unit} unavailable", self.unavailable));
         }
-        header
     }
 }
 
@@ -480,6 +737,72 @@ impl Candidate {
         ]
         .join("\t")
     }
+
+    fn dashboard_row(
+        &self,
+        agent: &AgentStatus,
+        task: &str,
+        now_ms: u64,
+        duplicate: bool,
+    ) -> String {
+        let duplicate_task = duplicate.then(|| {
+            let suffix = format!(" #{}", self.pane_id);
+            format!(
+                "{}{}",
+                fit_column(task, 19 - suffix.len()).trim_end(),
+                suffix
+            )
+        });
+        let table = agent_columns([
+            agent.state.table_label(),
+            agent.dashboard_name(),
+            &self.session,
+            duplicate_task.as_deref().unwrap_or(task),
+            &agent.age_at(now_ms),
+        ]);
+        let search = format!(
+            "{} {} {} {} {} #{}",
+            agent.label(),
+            self.session,
+            self.group,
+            self.title,
+            task,
+            self.pane_id
+        );
+        // fzf searches the two visible fields. Keep the full text past its display
+        // width, with horizontal scrolling disabled, so only the aligned row is drawn.
+        format!("{table:<1024}\t{search}\t{}\t{}", self.group, self.to_tsv())
+    }
+}
+
+fn agent_columns(columns: [&str; 5]) -> String {
+    columns
+        .into_iter()
+        .zip([9, 11, 17, 19, 4])
+        .map(|(text, width)| fit_column(text, width))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn fit_column(text: &str, width: usize) -> String {
+    let truncated = text.width() > width;
+    let limit = width - usize::from(truncated);
+    let mut result = String::new();
+    let mut cells = 0;
+    for grapheme in text.graphemes(true) {
+        let next = cells + grapheme.width();
+        if next > limit {
+            break;
+        }
+        result.push_str(grapheme);
+        cells = next;
+    }
+    if truncated {
+        result.push('…');
+        cells += 1;
+    }
+    result.push_str(&" ".repeat(width - cells));
+    result
 }
 
 fn command_candidates() -> Vec<Candidate> {
@@ -507,17 +830,24 @@ fn command_candidates() -> Vec<Candidate> {
         title: label.to_string(),
         command: "-".to_string(),
         cwd: "-".to_string(),
+        agent: None,
     })
     .collect()
 }
 
-fn tab_picker_preview(port: &impl PickerPort, session: &str, tab_id: &str, title: &str) -> String {
+fn tab_picker_preview(
+    port: &impl PickerPort,
+    session: &str,
+    tab_id: &str,
+    title: &str,
+    agent: Option<(&str, &str)>,
+) -> String {
     let title = if title.is_empty() || title == "-" {
         tab_id
     } else {
         title
     };
-    let label = format!("{} / {}", session.escape_debug(), title.escape_debug());
+    let mut label = format!("{} / {}", session.escape_debug(), title.escape_debug());
     let Some(snapshot) = tab_id
         .parse()
         .ok()
@@ -533,7 +863,14 @@ fn tab_picker_preview(port: &impl PickerPort, session: &str, tab_id: &str, title
     };
     let columns = dimension("FZF_PREVIEW_COLUMNS", 80, 512);
     let lines = dimension("FZF_PREVIEW_LINES", 24, 256);
-    tab_preview::render(snapshot, &label, columns, lines)
+    let selected = agent.and_then(|(pane_id, _)| pane_id.parse().ok());
+    if let Some(id) = selected {
+        label.push_str(&format!(" · #{id}"));
+    }
+    if let Some(branch) = agent.and_then(|(_, cwd)| port.picker_branch(cwd)) {
+        label.push_str(&format!(" · branch: {}", branch.escape_debug()));
+    }
+    tab_preview::render(snapshot, &label, columns, lines, selected)
 }
 
 fn pane_preview(port: &impl PickerPort, session: &str, tab_id: &str, pane_id: &str) -> String {
@@ -602,6 +939,7 @@ fn session_candidates(sessions: &[String], current: Option<&str>) -> Vec<Candida
                 title: session.clone(),
                 command: "-".to_string(),
                 cwd: "-".to_string(),
+                agent: None,
             }
         })
         .collect()
@@ -623,12 +961,18 @@ fn tab_candidates(session: &str, tabs: Vec<Value>) -> Vec<Candidate> {
                 title: name,
                 command: "-".to_string(),
                 cwd: "-".to_string(),
+                agent: None,
             })
         })
         .collect()
 }
 
-fn pane_candidates(session: &str, panes: Vec<Value>, current_pane: Option<&str>) -> Vec<Candidate> {
+fn pane_candidates(
+    session: &str,
+    panes: Vec<Value>,
+    current_pane: Option<&str>,
+    agents_only: bool,
+) -> Vec<Candidate> {
     panes
         .into_iter()
         .filter(selectable_terminal)
@@ -636,7 +980,7 @@ fn pane_candidates(session: &str, panes: Vec<Value>, current_pane: Option<&str>)
             !super::helper::is_navigation_helper(pane, &["pane_command", "terminal_command"])
         })
         .filter_map(|pane| {
-            let id = pane.get("id")?.as_u64()?.to_string();
+            let id = u32::try_from(pane.get("id")?.as_u64()?).ok()?.to_string();
             if Some(id.as_str()) == current_pane {
                 return None;
             }
@@ -653,9 +997,31 @@ fn pane_candidates(session: &str, panes: Vec<Value>, current_pane: Option<&str>)
             ));
             let command = text_field(first_text(&pane, &["pane_command", "terminal_command"]));
             let cwd = text_field(first_text(&pane, &["pane_cwd"]));
+            let status = AgentStatus::from_pane(&pane);
+            if agents_only && status.is_none() {
+                return None;
+            }
+            let mut display = match &status {
+                Some(status) if agents_only => {
+                    format!("{} · {session} / {tab} / {title}", status.label())
+                }
+                Some(status) => format!("[PANE] {session} / {tab} / {title} · {}", status.label()),
+                None => format!("[PANE] {session} / {tab} / {title}"),
+            };
+            if agents_only {
+                let project = std::path::Path::new(&cwd)
+                    .file_name()
+                    .and_then(|name| name.to_str());
+                if let Some(project) =
+                    project.filter(|name| !matches!(*name, "-") && *name != tab && *name != title)
+                {
+                    display.push_str(" · ");
+                    display.push_str(project);
+                }
+            }
 
             Some(Candidate {
-                display: format!("[PANE] {session} / {tab} / {title}"),
+                display,
                 kind: "pane".to_string(),
                 session: session.to_string(),
                 tab_id,
@@ -665,6 +1031,7 @@ fn pane_candidates(session: &str, panes: Vec<Value>, current_pane: Option<&str>)
                 title,
                 command,
                 cwd,
+                agent: status,
             })
         })
         .collect()
@@ -753,11 +1120,16 @@ mod tests {
             Some("current".to_string())
         }
 
-        fn session_snapshot(&self, _deadline: Instant) -> Result<SessionSnapshot, String> {
+        fn session_snapshot(
+            &self,
+            _mode: &PickerMode,
+            _deadline: Instant,
+        ) -> Result<SessionSnapshot, String> {
             Ok(SessionSnapshot {
                 active: vec!["target".to_string(), "current".to_string()],
                 current: Some("current".to_string()),
                 unavailable: 0,
+                views: None,
             })
         }
 
@@ -844,15 +1216,31 @@ mod tests {
             None
         }
 
+        fn picker_branch(&self, _cwd: &str) -> Option<String> {
+            None
+        }
+
         fn select_candidate(
+            &self,
+            candidates: &str,
+            _preview_command: Option<&str>,
+            _header: &str,
+        ) -> Result<Option<String>, String> {
+            Ok(candidates
+                .lines()
+                .find(|row| row.starts_with("[SESSION] target\tsession\ttarget\t"))
+                .map(str::to_owned))
+        }
+
+        fn select_agent(
             &self,
             _candidates: &str,
             _preview_command: &str,
             _header: &str,
-        ) -> Result<Option<String>, String> {
-            Ok(Some(
-                "[SESSION] target\tsession\ttarget\t-\t-\t-\ttarget\ttarget\t-\t-".to_string(),
-            ))
+            _query: Option<&str>,
+            _preferred: Option<&str>,
+        ) -> Result<Option<AgentChoice>, String> {
+            unreachable!()
         }
 
         fn show_picker_loading(&self, _message: &str) {}
@@ -861,6 +1249,10 @@ mod tests {
 
         fn navigate(&self, _target_json: &str) -> u8 {
             0
+        }
+
+        fn open_agent(&self, _session: &str, _tab_id: u32, _pane_id: u32) -> Result<(), String> {
+            unreachable!()
         }
 
         fn current_pane_is_floating(&self) -> bool {

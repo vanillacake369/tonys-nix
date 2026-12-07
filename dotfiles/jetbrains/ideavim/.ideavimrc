@@ -1,74 +1,88 @@
-" ==========================================
-" Leader
+" " ==========================================
+" Leader & Basic Settings
 " ==========================================
 let mapleader = " "
 let maplocalleader = " "
 
-
-" ==========================================
-" Editor Options
-" ==========================================
 set number
 set relativenumber
 set scrolloff=5
-
 set incsearch
 set hlsearch
 set ignorecase
 set smartcase
 
+" IdeaVim 전용 편의 기능
 set ideajoin
 set ideamarks
 set idearefactormode=keep
-
+set ideastatusicon=gray      " 상태바 아이콘을 깔끔하게 표시
 
 " ==========================================
-" Clipboard
+" Clipboard (시스템 클립보드 분리)
 " ==========================================
-" Yank만 시스템 클립보드 사용
+" Yank(복사)할 때만 시스템 클립보드 사용
 nnoremap y "+y
 xnoremap y "+y
 nnoremap yy "+yy
+nnoremap Y "+y$
 
-" Delete와 Change는 기본 레지스터 유지
-" IDE의 붙여넣기 기능 사용
+" IDE 붙여넣기 및 기본 레지스터 유지
 set clipboard=ideaput
-
 
 " ==========================================
 " IdeaVim Plugins
 " ==========================================
-set commentary
-set surround
-set argtextobj
-set textobj-entire
-
+set commentary               " gcc로 주석 토글
+set surround                 " cs, ds, ys로 괄호/따옴표 변경
+set argtextobj               " cia, daa 등으로 함수 인자 단위 편집
+set textobj-entire           " vae, yae 등으로 파일 전체 선택/복사
+set highlightedyank          " 복사한 영역을 잠깐 하이라이트로 표시 (추천)
+set which-key                " Leader 키 누른 후 단축키 팝업 안내 (추천)
+set notimeout                " which-key 팝업이 사라지지 않도록 설정
 
 " ==========================================
-" Navigation
+" Navigation & Window Management
 " ==========================================
+" 화면 중앙 유지 스크롤
 nnoremap <C-d> <C-d>zz
 nnoremap <C-u> <C-u>zz
 nnoremap <C-f> <C-f>zz
 nnoremap <C-b> <C-b>zz
-
 nnoremap n nzzzv
 nnoremap N Nzzzv
 
+" 창(Split) 이동을 <leader>w 없이 Ctrl + hjkl로 바로 이동 (매우 편함)
+nnoremap <C-h> <C-w>h
+nnoremap <C-j> <C-w>j
+nnoremap <C-k> <C-w>k
+nnoremap <C-l> <C-w>l
+
+" 창 분할 및 닫기
+nnoremap <leader>- <C-w>s
+nnoremap <leader>\| <C-w>v
+nnoremap <leader>wd <C-w>c
+
+" 탭 이동 및 닫기
+nmap <S-h> <Action>(PreviousTab)
+nmap <S-l> <Action>(NextTab)
+nmap <leader>bd <Action>(CloseContent)
 
 " ==========================================
 " LSP / Code Navigation
 " ==========================================
 nmap gd <Action>(GotoDeclaration)
-nmap gD <Action>(GotoDeclaration)
+nmap gD <Action>(GotoTypeDeclaration)
 nmap grr <Action>(FindUsages)
 nmap gri <Action>(GotoImplementation)
 nmap grn <Action>(RenameElement)
 nmap gra <Action>(ShowIntentionActions)
-
 nmap K <Action>(QuickJavaDoc)
 nmap gO <Action>(FileStructurePopup)
 
+" 에러/경고 위치로 빠르게 점프 (추가 추천)
+nmap ]d <Action>(GotoNextError)
+nmap [d <Action>(GotoPreviousError)
 
 " ==========================================
 " Search / Files
@@ -78,19 +92,15 @@ nmap <leader>ff <Action>(GotoFile)
 nmap <leader>fb <Action>(Switcher)
 nmap <leader>fg <Action>(FindInPath)
 nmap <leader>fr <Action>(RecentFiles)
-
 nmap <leader>e <Action>(ActivateProjectToolWindow)
 nmap <leader>E <Action>(SelectInProjectView)
-
 nnoremap <leader>nh :nohlsearch<CR>
 
-
 " ==========================================
-" Code
+" Code & Refactoring
 " ==========================================
 nmap <leader>cf <Action>(ReformatCode)
 xmap <leader>cf <Action>(ReformatCode)
-
 
 " ==========================================
 " Git
@@ -98,13 +108,11 @@ xmap <leader>cf <Action>(ReformatCode)
 nmap <leader>gb <Action>(Annotate)
 nmap <leader>gf <Action>(Vcs.ShowTabbedFileHistory)
 nmap <leader>gg <Action>(Vcs.QuickListPopupAction)
-
 nmap ]h <Action>(VcsShowNextChangeMarker)
 nmap [h <Action>(VcsShowPrevChangeMarker)
 
-
 " ==========================================
-" Debug
+" Debug & Run (DataGrip 쿼리 실행 포함)
 " ==========================================
 nmap <leader>dc <Action>(Debug)
 nmap <leader>db <Action>(ToggleLineBreakpoint)
@@ -113,38 +121,24 @@ nmap <leader>di <Action>(StepInto)
 nmap <leader>dO <Action>(StepOut)
 nmap <leader>dt <Action>(Stop)
 
-
-" ==========================================
-" Run / Test
-" ==========================================
 nmap <leader>rr <Action>(Run)
 nmap <leader>tt <Action>(RunClass)
 nmap <leader>tl <Action>(Rerun)
-
-
-" ==========================================
-" Buffers / Windows
-" ==========================================
-nmap <leader>bb <Action>(Switcher)
-nmap <leader>bd <Action>(CloseContent)
-
-nmap <S-h> <Action>(PreviousTab)
-nmap <S-l> <Action>(NextTab)
-
-nnoremap <leader>w- <C-w>s
-nnoremap <leader>w\| <C-w>v
-nnoremap <leader>wh <C-w>h
-nnoremap <leader>wj <C-w>j
-nnoremap <leader>wk <C-w>k
-nnoremap <leader>wl <C-w>l
-nnoremap <leader>wc <C-w>c
-
+nmap <leader>x <Action>(Execute)  " DataGrip에서 현재 쿼리 바로 실행
 
 " ==========================================
 " Visual Editing
 " ==========================================
 xnoremap < <gv
 xnoremap > >gv
-
 xnoremap J :m '>+1<CR>gv=gv
 xnoremap K :m '<-2<CR>gv=gv
+
+" ==========================================
+" Key Handler (충돌 방지)
+" ==========================================
+sethandler <C-c> a:vim
+sethandler <C-v> a:ide
+sethandler <C-f> a:vim
+sethandler <C-d> a:vim
+sethandler <C-u> a:vim

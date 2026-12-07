@@ -36,6 +36,10 @@ if [ "${1:-}" = "--session" ]; then
 fi
 
 if [ "${1:-}" = "list-sessions" ]; then
+  if [ "${ZELLIJ_STUB_BATCH:-}" = "1" ] && [ "${ZELLIJ_NAV_PICKER_QUERY:-}" = "panes" ]; then
+    printf '%s\n' '{"version":1,"unavailable":1,"sessions":[{"name":"healthy","tabs":null,"panes":[{"id":14,"tab_id":0,"title":"surviving-pane","is_selectable":true,"is_plugin":false,"exited":false}]}]}'
+    exit 0
+  fi
   cat <<'SESSIONS'
 current [Created 1s ago] (current)
 target [Created 1s ago]
@@ -60,6 +64,26 @@ if [ "${1:-}" = "attach" ] && [ "${2:-}" = "--create-background" ]; then
 fi
 
 if [ "${1:-}" = "action" ] && [ "${2:-}" = "list-panes" ]; then
+  if [ "${ZELLIJ_STUB_AGENTS:-0}" = "1" ]; then
+    if [ -n "${WORK_AGENT_GONE:-}" ] && [ -e "$WORK_AGENT_GONE" ]; then
+      printf '[]\n'
+      exit 0
+    fi
+    cat <<'JSON'
+[
+  {"id":1,"tab_id":0,"tab_name":"Work","title":"agent","is_selectable":true,"is_plugin":false,"exited":false,
+   "program_status":[{"app":"codex","id":null,"state":"Working","title":"리뷰 수정 반영"}]},
+  {"id":2,"tab_id":0,"tab_name":"Work","title":"agent","is_selectable":true,"is_plugin":false,"exited":false,
+   "program_status":[{"app":"claude","id":null,"state":"Blocked","kind":"Question","msg":"fixture-secret-message"}]},
+  {"id":3,"tab_id":0,"tab_name":"Work","title":"agent","is_selectable":true,"is_plugin":false,"exited":false,
+   "terminal_command":"/path/kiro-cli chat","program_status":[{"app":"kiro","id":"child","state":"Done"}]},
+  {"id":4,"tab_id":0,"tab_name":"Work","title":"shell","is_selectable":true,"is_plugin":false,"exited":false,
+   "attention":{"status":"NeedsYou","source":"Bell"}}
+]
+JSON
+    exit 0
+  fi
+
   if [ "${ZELLIJ_STUB_HELPER_SELF:-0}" = "1" ]; then
     cat <<JSON
 [
@@ -373,6 +397,12 @@ JSON
   exit 0
 fi
 
+if [ "${1:-}" = "action" ] && [ "${2:-}" = "pipe" ] &&
+   [ "${4:-}" = zellij-nav-agent-open ]; then
+  printf 'ok:queued\n'
+  exit 0
+fi
+
 if [ "${1:-}" = "action" ] && [ "${2:-}" = "list-tabs" ]; then
   printf '[{"tab_id":0,"position":0,"name":"Main"},{"tab_id":9,"position":1,"name":"Second"}]\n'
   exit 0
@@ -667,6 +697,258 @@ EOF
   grep -Fxq -- '--bind=ctrl-/:toggle-preview' "$ZELLIJ_NAV_STATE_DIR/fzf-args"
 }
 
+@test "picker uses the batch's healthy rows without rediscovering sessions" {
+  run env ZELLIJ_STUB_BATCH=1 "$ZELLIJ_NAV_TEST_BIN" picker-candidates --panes
+  [ "$status" -eq 0 ]
+  [[ "$output" == *$'\tpane\thealthy\t0\t14\t'* ]]
+  ! grep -q 'action list-panes' "$ZELLIJ_STUB_LOG"
+}
+
+@test "cancelling AGENTS makes no movement request" {
+  cat >"$WORK/bin/fzf" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$ZELLIJ_NAV_STATE_DIR/fzf-args"
+cat >/dev/null
+exit 130
+EOF
+  chmod +x "$WORK/bin/fzf"
+
+  run env ZELLIJ_STUB_AGENTS=1 ZELLIJ_PANE_ID=42 ZELLIJ_NAV_HELPER=1 bash "$PICKER" --agents
+  [ "$status" -eq 0 ]
+  grep -Fxq -- 'AGENTS   6 total   ALL SESSIONS' "$ZELLIJ_NAV_STATE_DIR/fzf-args"
+  ! grep -Eq 'action (pipe|switch-session|focus-pane|close-pane)' "$ZELLIJ_STUB_LOG"
+  [ ! -e "$ZELLIJ_NAV_STATE_DIR/previous-target.json" ]
+}
+
+@test "refreshing AGENTS keeps the search and reselects a surviving pane" {
+  cat >"$WORK/bin/fzf" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == *--filter=* ]]; then
+  awk -F '\t' '$6 == "current" && $8 == 2 { print }'
+elif [ -f "$ZELLIJ_NAV_STATE_DIR/refreshed" ]; then
+  printf '%s\n' "$@" >"$ZELLIJ_NAV_STATE_DIR/fzf-after-refresh"
+  cat >/dev/null
+  exit 130
+else
+  touch "$ZELLIJ_NAV_STATE_DIR/refreshed"
+  printf 'Claude\nctrl-r\n'
+  awk -F '\t' '$6 == "current" && $8 == 2 { print }'
+fi
+EOF
+  chmod +x "$WORK/bin/fzf"
+  run env ZELLIJ_SESSION_NAME=current ZELLIJ_STUB_AGENTS=1 ZELLIJ_PANE_ID=42 \
+    ZELLIJ_NAV_HELPER=1 bash "$PICKER" --agents
+  [ "$status" -eq 0 ]
+  grep -Fxq -- '--query=Claude' "$ZELLIJ_NAV_STATE_DIR/fzf-after-refresh"
+  grep -Fxq -- '--bind=start:pos(1)' "$ZELLIJ_NAV_STATE_DIR/fzf-after-refresh"
+  [ "$(grep -c 'zellij list-sessions ' "$ZELLIJ_STUB_LOG")" -eq 2 ]
+  ! grep -q 'action pipe' "$ZELLIJ_STUB_LOG"
+}
+
+@test "AGENTS can refresh a search with zero matches" {
+  cat >"$WORK/bin/fzf" <<'EOF'
+#!/usr/bin/env bash
+cat >/dev/null
+if [ -f "$ZELLIJ_NAV_STATE_DIR/refreshed" ]; then
+  printf '%s\n' "$@" >"$ZELLIJ_NAV_STATE_DIR/fzf-after-refresh"
+  exit 130
+fi
+touch "$ZELLIJ_NAV_STATE_DIR/refreshed"
+printf 'unmatched\nctrl-r\n'
+exit 1
+EOF
+  chmod +x "$WORK/bin/fzf"
+  run env ZELLIJ_SESSION_NAME=current ZELLIJ_STUB_AGENTS=1 ZELLIJ_PANE_ID=42 \
+    ZELLIJ_NAV_HELPER=1 bash "$PICKER" --agents
+  [ "$status" -eq 0 ]
+  grep -Fxq -- '--query=unmatched' "$ZELLIJ_NAV_STATE_DIR/fzf-after-refresh"
+}
+
+@test "agent status uses native pane reports, sorts attention first and keeps partial results" {
+  cat >"$WORK/bin/fzf" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"$ZELLIJ_NAV_STATE_DIR/fzf-args"
+cat >"$ZELLIJ_NAV_STATE_DIR/fzf-rows"
+exit 130
+EOF
+  chmod +x "$WORK/bin/fzf"
+
+  run env ZELLIJ_NAV_HELPER=1 ZELLIJ_PANE_ID=42 ZELLIJ_STUB_AGENTS=1 \
+    ZELLIJ_STUB_PICKER_FAILED_SESSION=target bash "$PICKER" --agents
+  [ "$status" -eq 0 ]
+  grep -Fxq -- 'AGENTS   3 total   ALL SESSIONS' "$ZELLIJ_NAV_STATE_DIR/fzf-args"
+  grep -Fxq -- '--bind=tab:toggle-preview,ctrl-/:toggle-preview' "$ZELLIJ_NAV_STATE_DIR/fzf-args"
+  grep -Fq -- '--render-preview agent-tab' "$ZELLIJ_NAV_STATE_DIR/fzf-args"
+  grep -Fxq '1 session unavailable' "$ZELLIJ_NAV_STATE_DIR/fzf-args"
+  [[ "$(sed -n '1p' "$ZELLIJ_NAV_STATE_DIR/fzf-rows")" == 'STATE'*'SESSION'*'TASK'*'AGE'* ]]
+  local table="$ZELLIJ_NAV_STATE_DIR/fzf-rows"
+  [[ "$(sed -n '2p' "$table" | cut -f1)" =~ ^'! Ask'[[:space:]]+'Claude Code'[[:space:]]+current[[:space:]] ]]
+  [[ "$(sed -n '3p' "$table" | cut -f1)" =~ ^'● Run'[[:space:]]+Codex[[:space:]]+current[[:space:]]+'리뷰 수정 반영' ]]
+  [[ "$(sed -n '4p' "$table" | cut -f1)" =~ ^'? Unknown'[[:space:]]+'Kiro CLI'[[:space:]]+current[[:space:]] ]]
+  grep -Fq 'Needs input (question) · Claude Code' "$table"
+  grep -Fq 'Status unknown · Kiro CLI' "$table"
+  [ "$(wc -l <"$ZELLIJ_NAV_STATE_DIR/fzf-rows")" -eq 4 ]
+  ! grep -Eq 'fixture-secret-message|dump-screen|list-tabs|close-pane' "$ZELLIJ_NAV_STATE_DIR/fzf-rows" "$ZELLIJ_STUB_LOG"
+  [ "$(grep -c 'zellij list-sessions ' "$ZELLIJ_STUB_LOG")" -eq 1 ]
+  [ "$(grep -c 'action list-panes ' "$ZELLIJ_STUB_LOG")" -eq 2 ]
+}
+
+@test "AGENTS keeps the current client when a pane belongs to another session" {
+  cat >"$WORK/bin/fzf" <<'EOF'
+#!/usr/bin/env bash
+printf '\n\n'
+awk -F '\t' '$6 == "target" && $8 == 2 { print }'
+EOF
+  chmod +x "$WORK/bin/fzf"
+
+  run env ZELLIJ_SESSION_NAME=current ZELLIJ_PANE_ID=42 ZELLIJ_NAV_HELPER=1 \
+    ZELLIJ_NAV_AGENT_PICKER_ID=fixture ZELLIJ_STUB_AGENTS=1 bash "$PICKER" --agents
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Use Session Manager"* ]]
+  ! grep -q 'action pipe --name zellij-nav-agent-open' "$ZELLIJ_STUB_LOG"
+}
+
+@test "AGENTS sends the selected local pane to the launching plugin and rejects a closed pane" {
+  export WORK_AGENT_GONE="$WORK/agent-gone"
+  cat >"$WORK/bin/fzf" <<'EOF'
+#!/usr/bin/env bash
+printf '\n\n'
+awk -F '\t' '$6 == "current" && $8 == 2 { print }'
+if [ "${CLOSE_SELECTED_AGENT:-0}" = 1 ]; then
+  touch "$WORK_AGENT_GONE"
+fi
+EOF
+  chmod +x "$WORK/bin/fzf"
+
+  run env ZELLIJ_SESSION_NAME=current ZELLIJ_PANE_ID=42 ZELLIJ_NAV_HELPER=1 \
+    ZELLIJ_NAV_AGENT_PICKER_ID=fixture ZELLIJ_STUB_AGENTS=1 bash "$PICKER" --agents
+  [ "$status" -eq 0 ]
+  grep -Fq $'action pipe --name zellij-nav-agent-open --plugin nav-agents --plugin-configuration _zellij_id=fixture -- 42\t2\tcurrent\tcurrent' "$ZELLIJ_STUB_LOG"
+  [ ! -e "$ZELLIJ_NAV_STATE_DIR/previous-target.json" ]
+
+  run env ZELLIJ_SESSION_NAME=current ZELLIJ_PANE_ID=42 ZELLIJ_NAV_HELPER=1 \
+    ZELLIJ_NAV_AGENT_PICKER_ID=fixture ZELLIJ_STUB_AGENTS=1 CLOSE_SELECTED_AGENT=1 bash "$PICKER" --agents
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Agent pane changed or closed"* ]]
+  [ "$(grep -c 'action pipe --name zellij-nav-agent-open' "$ZELLIJ_STUB_LOG")" -eq 1 ]
+}
+
+@test "codex completion reaches a local desktop notifier once without sending the hook body" {
+  cat >"$WORK/bin/terminal-notifier" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" >>"$ZELLIJ_NAV_STATE_DIR/toast"
+EOF
+  chmod +x "$WORK/bin/terminal-notifier"
+  cp "$WORK/bin/terminal-notifier" "$WORK/bin/notify-send"
+  local event='{"type":"agent-turn-complete","thread-id":"thread","turn-id":"turn1","last-assistant-message":"private-hook-body"}'
+  local prompt='{"hook_event_name":"UserPromptSubmit","session_id":"thread","turn_id":"turn1","prompt":"private-hook-body"}'
+  "$ZELLIJ_NAV_TEST_BIN" agent-notify codex "$event"
+  [ ! -e "$ZELLIJ_NAV_STATE_DIR/toast" ]
+  printf '%s' "$prompt" | "$ZELLIJ_NAV_TEST_BIN" agent-notify codex-prompt
+  "$ZELLIJ_NAV_TEST_BIN" agent-notify codex "$event" &
+  local first=$!
+  "$ZELLIJ_NAV_TEST_BIN" agent-notify codex "$event" &
+  wait "$first" "$!"
+  [ "$(grep -c '^Codex · Turn complete$' "$ZELLIJ_NAV_STATE_DIR/toast")" -eq 1 ]
+  grep -Fq 'Zellij session · current' "$ZELLIJ_NAV_STATE_DIR/toast"
+  ! grep -q 'private-hook-body' "$ZELLIJ_NAV_STATE_DIR/toast" "$ZELLIJ_NAV_STATE_DIR/completion-turns"
+  "$ZELLIJ_NAV_TEST_BIN" agent-notify codex "${event/thread/utility-thread}"
+  run env -u ZELLIJ_SESSION_NAME "$ZELLIJ_NAV_TEST_BIN" agent-notify codex "${event/turn1/turn2}"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^Codex · Turn complete$' "$ZELLIJ_NAV_STATE_DIR/toast")" -eq 1 ]
+}
+
+@test "using the Codex completion hook preserves native needs-input and failure notices" {
+  cat >"$WORK/bin/codex-toasts" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" >>"$ZELLIJ_NAV_STATE_DIR/toast"
+EOF
+  chmod +x "$WORK/bin/codex-toasts"
+  export ZELLIJ_NAV_NOTIFIER="$WORK/bin/codex-toasts" ZELLIJ_NAV_CODEX_NOTIFY=hook ZELLIJ_SESSION_NAME=current
+  run "$ZELLIJ_NAV_TEST_BIN" agent-notify native $'codex\tdone\t7'
+  [ "$status" -eq 0 ]
+  [ ! -e "$ZELLIJ_NAV_STATE_DIR/toast" ]
+  run "$ZELLIJ_NAV_TEST_BIN" agent-notify native $'codex\tblocked\t7'
+  [ "$status" -eq 0 ]
+  run "$ZELLIJ_NAV_TEST_BIN" agent-notify native $'codex\terror\t7'
+  [ "$status" -eq 0 ]
+  grep -Fxq 'Codex · Needs input' "$ZELLIJ_NAV_STATE_DIR/toast"
+  grep -Fxq 'Codex · Failed' "$ZELLIJ_NAV_STATE_DIR/toast"
+}
+
+@test "macOS notification targets the focused existing WezTerm terminal without spawning" {
+  [ "$(uname -s)" = Darwin ] || skip "macOS notification click action"
+  export HOME="$WORK/home"
+  mkdir -p "$HOME"
+  export NOTIFICATION_LOG="$WORK/notification"
+  export SWITCH_LOG="$WORK/switch"
+  export WEZTERM_LOG="$WORK/wezterm"
+  export ZELLIJ_SOCKET_DIR="$WORK/origin socket"
+  export ZELLIJ_NAV_NOTIFIER="$WORK/bin/terminal-notifier"
+  export ZELLIJ_NAV_WEZTERM="$WORK/bin/wezterm"
+  export ZELLIJ_REAL_BINARY="$WORK/bin/notification-zellij"
+  export TEST_SESSION="-agent' \$(touch \"\$SWITCH_LOG.unexpected\")"
+  cat >"$ZELLIJ_NAV_NOTIFIER" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" >"$NOTIFICATION_LOG"
+EOF
+  cat >"$ZELLIJ_NAV_WEZTERM" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$WEZTERM_LOG"
+case "$*" in
+  'cli --no-auto-start list-clients --format json')
+    printf '%s\n' '[{"pid":2147483647,"idle_time":{"secs":11,"nanos":0},"focused_pane_id":3},
+      {"pid":2147483647,"idle_time":{"secs":2,"nanos":0},"focused_pane_id":6}]'
+    ;;
+  'cli --no-auto-start list --format json')
+    if [ "${PLAIN_PANE:-}" = 1 ]; then
+      printf '%s\n' '[{"pane_id":3,"tty_name":"/dev/ttys031"},{"pane_id":6,"tty_name":null}]'
+    else
+      printf '%s\n' '[{"pane_id":3,"tty_name":"/dev/ttys031"},{"pane_id":6,"tty_name":"/dev/ttys042"}]'
+    fi
+    ;;
+  *) exit 9 ;;
+esac
+EOF
+  cat >"$ZELLIJ_REAL_BINARY" <<'EOF'
+#!/bin/sh
+[ "$ZELLIJ_SOCKET_DIR" = "${SWITCH_LOG%/*}/origin socket" ] || exit 3
+[ -z "$ZELLIJ_SESSION_NAME" ] || exit 4
+[ "$1" = action ] && [ "$2" = switch-wezterm-client ] || exit 5
+if [ "${STALE_ALERT:-}" = 1 ]; then
+  printf '%s\n' "The notification's Zellij session is no longer running." >&2
+  exit 1
+fi
+printf '%s\n' "$@" >"$SWITCH_LOG"
+EOF
+  chmod +x "$ZELLIJ_NAV_NOTIFIER" "$ZELLIJ_NAV_WEZTERM" "$ZELLIJ_REAL_BINARY"
+  run env ZELLIJ_SESSION_NAME="$TEST_SESSION" "$ZELLIJ_NAV_TEST_BIN" agent-notify native \
+    $'Claude Code\tdone\t7\t리뷰 수정 반영\t'
+  [ "$status" -eq 0 ]
+  grep -Fxq 'Claude Code · Turn complete' "$NOTIFICATION_LOG"
+  grep -Fxq 'Task · 리뷰 수정 반영' "$NOTIFICATION_LOG"
+  grep -Fxq "Zellij session · $TEST_SESSION · pane 7" "$NOTIFICATION_LOG"
+  local callback
+  callback=$(awk '$0 == "-execute" { getline; print; exit }' "$NOTIFICATION_LOG")
+  [ -n "$callback" ]
+  run env -u ZELLIJ_SOCKET_DIR ZELLIJ_SESSION_NAME=unrelated PATH=/usr/bin:/bin /bin/sh -c "$callback"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$SWITCH_LOG")" = $'action\nswitch-wezterm-client\n--tty\n/dev/ttys042\n'"--session=$TEST_SESSION" ]
+  [ "$(cat "$WEZTERM_LOG")" = $'cli --no-auto-start list-clients --format json\ncli --no-auto-start list --format json' ]
+  [ ! -e "$SWITCH_LOG.unexpected" ]
+  rm "$SWITCH_LOG"
+
+  run env STALE_ALERT=1 /bin/sh -c "$callback"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Zellij session is no longer running"* ]]
+  [ ! -e "$SWITCH_LOG" ]
+
+  run env PLAIN_PANE=1 /bin/sh -c "$callback"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"has no local terminal"* ]]
+  [ ! -e "$SWITCH_LOG" ]
+}
+
 @test "global picker lists tabs and panes with session-scoped IDs" {
   run "$ZELLIJ_NAV_TEST_BIN" picker-candidates --all
   [ "$status" -eq 0 ]
@@ -749,7 +1031,7 @@ EOF
 
   run grep -q "rust picker-command session-manager" "$ZELLIJ_STUB_LOG"
   [ "$status" -eq 0 ]
-  run grep -q "zellij action launch-or-focus-plugin --floating --move-to-focused-tab zellij:session-manager" "$ZELLIJ_STUB_LOG"
+  run grep -q "zellij action launch-or-focus-plugin --floating --move-to-focused-tab session-manager" "$ZELLIJ_STUB_LOG"
   [ "$status" -ne 0 ]
 }
 
@@ -764,7 +1046,7 @@ EOF
   wait_for_log "command executed command_id=session-manager"
   wait_for_log "closing helper pane session=current pane=terminal_42"
   wait_for_log "closed helper pane session=current pane=terminal_42"
-  run grep -q "zellij action launch-or-focus-plugin --floating --move-to-focused-tab zellij:session-manager" "$ZELLIJ_STUB_LOG"
+  run grep -q "zellij action launch-or-focus-plugin --floating --move-to-focused-tab session-manager" "$ZELLIJ_STUB_LOG"
   [ "$status" -eq 0 ]
   run grep -q "zellij --session current action close-pane --pane-id terminal_42" "$ZELLIJ_STUB_LOG"
   [ "$status" -eq 0 ]

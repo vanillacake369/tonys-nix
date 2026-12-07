@@ -44,36 +44,39 @@ Enter  Open     Ctrl+/  Preview     Esc  Close
 
 ## Session Manager와 에이전트 상태
 
-- `Alt+s → w`와 팔레트의 `Session Manager` 명령은 같은 내장 화면을 연다. Manager를 열고 취소한 뒤에도 `Alt+n`은 직전 작업 세션으로 간다. 작업 세션 A에서 Manager로 B에 연결했다면 두 번의 `Alt+n`으로 A를 거쳐 B로 돌아온다. 왕복 자체에 별도 팔레트를 띄우지 않는다. `Alt+Shift+N`은 직전 pane, `Alt+/` 도움말은 두 동작을 각각 이름 붙여 보여 준다.
+- `Alt+s → w`와 팔레트의 `Session Manager` 명령은 Inbox 탭을 숨긴 같은 내장 세션 관리 화면을 연다. Manager를 열고 취소한 뒤에도 `Alt+n`은 직전 작업 세션으로 간다. 작업 세션 A에서 Manager로 B에 연결했다면 두 번의 `Alt+n`으로 A를 거쳐 B로 돌아온다. `Alt+Shift+N`은 직전 pane, `Alt+/` 도움말은 두 동작을 각각 이름 붙여 보여 준다.
 
-### Agent 메뉴와 상태창
+### AGENTS
 
-`Alt+a`(소문자)는 작은 floating 메뉴를 연다. 이어서 `s`를 누르면 같은 영역이 에이전트 상태 목록으로 바뀐다. `Esc`는 두 화면 어디서든 원래 작업으로 돌아간다. 메뉴에서 다른 키를 눌러도 명령은 실행되지 않는다.
+`Alt+a`를 누르면 상태 표시줄에 `AGENT`가 표시되고 현재 작업 화면에서 다음 키를 기다린다. `s`가 AGENTS를 열고 `Esc`는 원래 작업으로 돌아간다. 두 단축키는 `Alt+/`에서 `AGENTS`로 찾을 수 있다. 좁은 화면에는 표 아래, 넓은 화면에는 오른쪽에 선택한 탭의 화면을 열린 상태로 배치한다.
 
 ```text
-Agent
-s  Status     Esc  Close
-
-Agent status >
-Enter  Open     Esc  Close
-
-> Needs input (approval)   Claude Code   payments / review / agent
-  Working                  Codex CLI     infra / deploy / agent
-  Done                     Kiro CLI      tooling / tests / agent
+AGENTS   8 total   ALL SESSIONS
+! 0 Wait   ✓ 2 Done   ● 2 Run   ○ 4 Idle
+Search agents…                                                8/8
+  STATE     AI          SESSION            TASK                AGE
+› ✓ Done    Codex       FV458-RTU          리뷰 수정 반영      2m
+  ✓ Done    Codex       KNOWLEDGE          v10 발표자료 변환   5m
+  ● Run     Codex       DV148-EPHEMERAL    M2 검증 및 커밋     3m
+  ○ Idle    Claude Code KNOWLEDGE          —                   21m
+────────────────────────── Tab Preview ───────────────────────────
+FV458-RTU / Tab 1 · FV-458
+[선택한 탭의 분할 화면]
+↵ Open   j/k Move   / Find   Tab Preview   Esc Close
 ```
 
-상태 목록은 입력 필요 → 오류 → 실행 → 완료 → 대기 → 미확인 순으로 먼저 보여 준다. 입력을 시작하면 검색 순위를 적용한다. 보고 시점의 상태를 보여 주며 다시 열면 새로 조회한다. 에이전트만 식별됐으면 `Status unknown`, 최신 상태인지 확인할 수 없는 보고에는 `Last reported`를 쓴다. 조회한 세션에 에이전트가 없으면 `No agents found`라고 표시하고 일부 조회가 실패했다면 그 수도 함께 표시한다. 일반 팔레트에서도 같은 상태 문구를 쓴다. `Enter`는 기존 pane 이동 경로를 사용하고 목적지가 확인되지 않으면 실패 이유를 보여 준다.
+요약에는 전체 조회 결과를, 검색창 오른쪽에는 필터 결과를 표시한다. 오류와 미확인 건수는 있을 때 추가한다. 행은 입력 필요 → 오류 → 실행 → 완료 → 대기 → 미확인 순이다. 입력이 필요한 사유는 승인·질문·로그인으로 구별한다. `AI` 열에는 `Codex`, `Claude Code`, `Kiro CLI`를 표시한다. `AGE`는 화면을 연 시점 기준 마지막 pane 전체 보고의 상대 시간이다. 보고가 없으면 `—`를 표시한다. 작업 제목과 브랜치도 확인 가능한 값만 표시한다.
+
+처음에는 `j/k` 또는 ↑/↓로 이동하고 바로 검색어를 입력할 수 있다. `/` 뒤에는 j·k·/도 검색 문자로 입력되며, ↑/↓로 옮긴다. 잘린 세션·탭·작업 이름도 검색할 수 있다. `Tab`과 `Ctrl+/`로 프리뷰를 토글한다. 검색어와 선택 행은 유지한다. 빈 목록, 검색 결과 없음, 조회 일부 실패, 탭 프리뷰 실패를 구분한다. `Enter`는 이 클라이언트를 선택한 세션의 탭과 pane으로 이동한다. pane이 이미 닫혔으면 화면을 새로 열도록 안내한다.
 
 ### 완료를 알아차리는 흐름
 
-후속 단계에서 다른 세션의 에이전트가 완료하면 현재 작업 화면에 확인 가능한 표식이 남고, `Alt+s → i`로 내장 Inbox를 연다. Inbox에서 항목을 선택하고 `Enter`를 누르면 원래 작업 pane으로 간다. 현재 화면을 빼앗는 팝업이나 자동 이동은 기본 흐름에 넣지 않는다. 현재 작업 화면의 내장 표식이 완료를 충분히 알려 주지 못하는 경우에는 `1 agent done`처럼 미확인 개수만 표시하는 방법을 검토한다. `Done`은 에이전트가 보고한 응답·실행 종료다. 후속 작업까지 모두 끝났다고 알리려면 별도의 명시적 종료 신호가 필요하다.
-
-후속 단축키 후보 `Alt+a → i`는 같은 client에서 Inbox를 열 수 있다고 확인한 뒤 메뉴에 추가한다. 이 시나리오의 기본 Inbox 진입점은 `Alt+s → i`다.
+에이전트가 완료·입력 대기·실패를 보고하면 작업 포커스를 유지한 채 OS 배너를 보낸다. 예를 들어 제목은 `Claude Code · Needs input`, 본문은 `Zellij session · feature-x · pane 2`다. macOS에서는 배너를 클릭해 지금 포커스된 WezTerm pane 안에서 해당 세션으로 이동한다. 입력 대기에는 `Alt+a → n`으로 확인할 pane도 열 수 있다. 여러 완료를 비교할 때는 `Alt+a → s`에서 세션 이름으로 검색하고 탭을 미리 본 뒤 `Enter`로 이동한다. 프롬프트·응답·작업 경로는 배너에 싣지 않는다.
 
 ## UI 수용 기준
 
 - V1에서 80열과 120열, 색상 없는 환경, 한글·공백이 있는 중복 이름으로 대상 세션을 구분하고 선택할 수 있는지 확인한다.
 - V3에서 부분 조회, 검색 결과 없음, 대상 종료를 서로 다른 안내로 확인한다. 미리보기를 열고 닫아도 검색어와 선택 행이 유지된다.
 - V4에서 Manager 두 진입점과 `Alt+n`을 실제 키로 눌러 같은 PTY의 화면을 확인한다. V6에서는 색상 없이도 승인 대기와 상태 미확인을 구별한다.
-- V6a에서 두 키를 연이어 누르면 floating 상태창이 하나만 보이고, 취소와 선택이 원래 client에서 동작하는지 확인한다. V8에서는 다른 세션의 완료를 현재 작업을 계속한 채 알아차리고 Inbox에서 찾을 수 있는지 확인한다.
+- V6a에서 두 키를 연이어 누르면 floating 상태창이 하나만 보이고, 취소와 선택이 원래 client에서 동작하는지 확인한다. V8에서는 다른 세션의 완료를 OS 배너로 알아차리고 `Alt+a → n`으로 돌아가는 흐름을 확인한다.
 - 첫 화면과 미리보기는 각각 [P1과 P4](performance.md)의 성능 기준을 따른다. Manager를 경유한 왕복은 P5를 사용한다.

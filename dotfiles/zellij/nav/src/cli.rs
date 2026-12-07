@@ -28,6 +28,10 @@ enum CliCommand {
     AutoProject,
     ReloadProjects,
     Diagnose,
+    AgentNotify {
+        action: String,
+        notification: Option<String>,
+    },
     PickerCandidates {
         mode: String,
     },
@@ -93,6 +97,10 @@ impl CliCommand {
             Some("toggle") => Ok(Self::Toggle),
             Some("context-toggle-run") => Ok(Self::ContextToggleRun),
             Some("diagnose") => Ok(Self::Diagnose),
+            Some("agent-notify") => Ok(Self::AgentNotify {
+                action: args.next().unwrap_or_default(),
+                notification: args.next(),
+            }),
             Some("picker-candidates") => Ok(Self::PickerCandidates {
                 mode: args.next().unwrap_or_else(|| "--all".to_string()),
             }),
@@ -182,6 +190,10 @@ impl CliCommand {
             Self::AutoProject => feature::repo::auto_project(&runtime),
             Self::ReloadProjects => feature::repo::reload_projects(&runtime),
             Self::Diagnose => print_output(feature::diagnose::run(&runtime)),
+            Self::AgentNotify {
+                action,
+                notification,
+            } => runtime.agent_notify(&action, notification.as_deref()),
             Self::PickerCandidates { mode } => {
                 print_output(feature::picker::candidates(&runtime, &mode))
             }
@@ -412,5 +424,5 @@ fn exit(result: Result<u8, String>) -> ExitCode {
 }
 
 fn usage() -> String {
-    "usage: zellij-nav <toggle|context-toggle-run|navigate TARGET_JSON|record-current REASON|repo [REPO]|repo-to REPO|projects --json|auto-project|reload-projects|diagnose|picker-candidates MODE|picker-target SELECTION|picker-command COMMAND_ID|picker-preview KIND SESSION TAB_ID PANE_ID COMMAND_ID LABEL|picker-run MODE PREVIEW_PROGRAM|helper-focus-underlying|helper-close SESSION PANE_ID|plugin-switch SESSION KIND TAB_ID PANE_ID|sidecar-plan SESSION KIND TAB_ID PANE_ID|sidecar-prepare SESSION KIND TAB_ID PANE_ID|sidecar-wait-attached SESSION PREVIOUS_CLIENT_COUNT|sidecar-run SESSION KIND TAB_ID PANE_ID>".to_string()
+    "usage: zellij-nav <toggle|context-toggle-run|navigate TARGET_JSON|record-current REASON|repo [REPO]|repo-to REPO|projects --json|auto-project|reload-projects|diagnose|agent-notify ACTION|picker-candidates MODE|picker-target SELECTION|picker-command COMMAND_ID|picker-preview KIND SESSION TAB_ID PANE_ID COMMAND_ID LABEL|picker-run MODE PREVIEW_PROGRAM|helper-focus-underlying|helper-close SESSION PANE_ID|plugin-switch SESSION KIND TAB_ID PANE_ID|sidecar-plan SESSION KIND TAB_ID PANE_ID|sidecar-prepare SESSION KIND TAB_ID PANE_ID|sidecar-wait-attached SESSION PREVIOUS_CLIENT_COUNT|sidecar-run SESSION KIND TAB_ID PANE_ID>".to_string()
 }
