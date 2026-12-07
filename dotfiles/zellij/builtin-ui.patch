@@ -1,3 +1,16 @@
+diff --git a/default-plugins/bars/src/compact_bar/action_types.rs b/default-plugins/bars/src/compact_bar/action_types.rs
+index 5bf9acf..4081147 100644
+--- a/default-plugins/bars/src/compact_bar/action_types.rs
++++ b/default-plugins/bars/src/compact_bar/action_types.rs
+@@ -81,7 +81,7 @@ impl ActionType {
+             ActionType::SwitchToMode(input_mode) if input_mode == &InputMode::Normal => {
+                 "Unlock".to_string()
+             },
+-            ActionType::SwitchToMode(input_mode) => format!("{:?}", input_mode),
++            ActionType::SwitchToMode(input_mode) => input_mode.display_name(),
+             ActionType::TogglePaneEmbedOrFloating => "Float or embed".to_string(),
+             ActionType::NewStackedPane => "New stacked pane".to_string(),
+             ActionType::ToggleFocusFullscreen => "Toggle fullscreen".to_string(),
 diff --git a/default-plugins/bars/src/compact_bar/line.rs b/default-plugins/bars/src/compact_bar/line.rs
 index 7cd92ce..e27790a 100644
 --- a/default-plugins/bars/src/compact_bar/line.rs
@@ -12,9 +25,27 @@ index 7cd92ce..e27790a 100644
 
          if self.cols.saturating_sub(used_len) >= mode_len {
 diff --git a/default-plugins/bars/src/compact_bar/mod.rs b/default-plugins/bars/src/compact_bar/mod.rs
-index ee90bdf..8377889 100644
+index ee90bdf..e745e67 100644
 --- a/default-plugins/bars/src/compact_bar/mod.rs
 +++ b/default-plugins/bars/src/compact_bar/mod.rs
+@@ -929,7 +929,7 @@ impl CompactBar {
+             .with_plugin_url("zellij:OWN_URL")
+             .with_plugin_config(tooltip_config)
+             .with_floating_pane_coordinates(self.calculate_tooltip_coordinates(client_id))
+-            .new_plugin_instance_should_have_pane_title(format!("{:?}", mode))
++            .new_plugin_instance_should_have_pane_title(mode.display_name())
+     }
+
+     fn update_tooltip_for_mode_change(
+@@ -940,7 +940,7 @@ impl CompactBar {
+     ) {
+         let coordinates = self.calculate_tooltip_coordinates(client_id);
+         change_floating_panes_coordinates(vec![(PaneId::Plugin(slot_id), coordinates)]);
+-        rename_plugin_pane(slot_id, format!("{:?}", new_mode));
++        rename_plugin_pane(slot_id, new_mode.display_name());
+     }
+
+     fn move_tooltip_to_new_tab(&mut self, slot_id: SlotId, new_tab_index: usize) {
 @@ -1044,7 +1044,18 @@ impl CompactBar {
                  return;
              }
@@ -43,24 +74,36 @@ index ee90bdf..8377889 100644
          }
      }
  }
+diff --git a/default-plugins/bars/src/compact_bar/tooltip.rs b/default-plugins/bars/src/compact_bar/tooltip.rs
+index 87a5f1e..ceb6c3f 100644
+--- a/default-plugins/bars/src/compact_bar/tooltip.rs
++++ b/default-plugins/bars/src/compact_bar/tooltip.rs
+@@ -308,9 +308,7 @@ impl<'a> TooltipRenderer<'a> {
+                 InputMode::RenameTab => "Renaming tab...".to_owned(),
+                 InputMode::RenamePane => "Renaming pane...".to_owned(),
+                 InputMode::RenameSession => "Renaming session...".to_owned(),
+-                _ => {
+-                    format!("{:?}", self.mode_info.mode)
+-                },
++                _ => self.mode_info.mode.display_name(),
+             };
+             let total_width = display_width(&tooltip_text);
+             table = table.add_styled_row(vec![Text::from(tooltip_text).color_all(0)]);
 diff --git a/default-plugins/bars/src/mode_hints.rs b/default-plugins/bars/src/mode_hints.rs
-index faa87c1..577ab8d 100644
+index faa87c1..2d57d6a 100644
 --- a/default-plugins/bars/src/mode_hints.rs
 +++ b/default-plugins/bars/src/mode_hints.rs
-@@ -12,7 +12,10 @@ pub struct ModeHints {
+@@ -12,7 +12,7 @@ pub struct ModeHints {
  }
 
  pub fn mode_label(mode: InputMode) -> String {
 -    format!("{:?}", mode).to_uppercase()
-+    match mode {
-+        InputMode::Tmux => "AGENT".to_owned(),
-+        _ => format!("{mode:?}").to_uppercase(),
-+    }
++    mode.display_name().to_uppercase()
  }
 
  fn content_size(mode_info: &ModeInfo) -> (usize, usize) {
 diff --git a/default-plugins/bars/src/status_bar/first_line.rs b/default-plugins/bars/src/status_bar/first_line.rs
-index 4727d6f..4aae9a4 100644
+index 4727d6f..3b16e65 100644
 --- a/default-plugins/bars/src/status_bar/first_line.rs
 +++ b/default-plugins/bars/src/status_bar/first_line.rs
 @@ -55,7 +55,7 @@ impl KeyShortcut {
@@ -77,8 +120,69 @@ index 4727d6f..4aae9a4 100644
              KeyAction::Session => String::from("Se"),
              KeyAction::Move => String::from("Mo"),
 -            KeyAction::Tmux => String::from("Tm"),
-+            KeyAction::Tmux => String::from("Ag"),
++            KeyAction::Tmux => self.full_text(),
          }
+     }
+ }
+diff --git a/default-plugins/configuration/src/bindings_list.rs b/default-plugins/configuration/src/bindings_list.rs
+index 2d10965..5f20c26 100644
+--- a/default-plugins/configuration/src/bindings_list.rs
++++ b/default-plugins/configuration/src/bindings_list.rs
+@@ -39,7 +39,7 @@ pub fn all_modes() -> Vec<InputMode> {
+ }
+
+ pub fn mode_name(mode: InputMode) -> String {
+-    format!("{:?}", mode)
++    mode.display_name()
+ }
+
+ pub const ALL_MODES: &str = "All modes";
+diff --git a/default-plugins/configuration/src/page.rs b/default-plugins/configuration/src/page.rs
+index 5b651c7..8cbcf52 100644
+--- a/default-plugins/configuration/src/page.rs
++++ b/default-plugins/configuration/src/page.rs
+@@ -241,7 +241,11 @@ pub fn short_action_text(text: &str) -> String {
+ }
+
+ pub fn mode_label(value: &str) -> Option<&'static str> {
+-    const LABELS: [&str; 14] = [
++    if value.eq_ignore_ascii_case("tmux") {
++        return Some(InputMode::AGENT_LABEL);
++    }
++
++    const LABELS: [&str; 13] = [
+         "Normal",
+         "Locked",
+         "Pane",
+@@ -255,7 +259,6 @@ pub fn mode_label(value: &str) -> Option<&'static str> {
+         "RenamePane",
+         "RenameSession",
+         "Session",
+-        "Tmux",
+     ];
+     LABELS
+         .iter()
+@@ -857,7 +860,7 @@ mod tests {
+     fn mode_names_are_capitalized_only_for_display() {
+         assert_eq!(
+             action_display_text("SwitchToMode \"tmux\";"),
+-            "SwitchToMode \"Tmux\""
++            "SwitchToMode \"AGENT\""
+         );
+         assert_eq!(
+             action_display_text("SwitchToMode \"entersearch\""),
+diff --git a/default-plugins/configuration/src/settings.rs b/default-plugins/configuration/src/settings.rs
+index 35e13af..1eb84b9 100644
+--- a/default-plugins/configuration/src/settings.rs
++++ b/default-plugins/configuration/src/settings.rs
+@@ -2642,7 +2642,8 @@ mod tests {
+     fn mode_choices_are_shown_capitalized_and_saved_lowercase() {
+         assert_eq!(mode_choice_label("normal"), "Normal");
+         assert_eq!(option_value("Normal"), "normal");
+-        assert_eq!(option_value("Tmux"), "tmux");
++        assert_eq!(mode_choice_label("tmux"), "AGENT");
++        assert_eq!(option_value("AGENT"), "tmux");
+         assert_eq!(option_value("nord"), "nord");
      }
  }
 diff --git a/default-plugins/session-manager/src/main.rs b/default-plugins/session-manager/src/main.rs
@@ -121,3 +225,25 @@ index bc1d5be..12983c8 100644
      }
      fn shows_ages(&self) -> bool {
          self.panel.size == Some(PanelSize::Card) || self.inbox_is_shown()
+diff --git a/zellij-utils/src/data.rs b/zellij-utils/src/data.rs
+index f364b46..809be88 100644
+--- a/zellij-utils/src/data.rs
++++ b/zellij-utils/src/data.rs
+@@ -1995,6 +1995,17 @@ pub enum InputMode {
+     RenameSession,
+ }
+
++impl InputMode {
++    pub const AGENT_LABEL: &'static str = "AGENT";
++
++    pub fn display_name(self) -> String {
++        match self {
++            Self::Tmux => Self::AGENT_LABEL.to_owned(),
++            _ => format!("{self:?}"),
++        }
++    }
++}
++
+ impl Default for InputMode {
+     fn default() -> InputMode {
+         InputMode::Normal

@@ -41,7 +41,7 @@
           runHook postInstall
         '';
       });
-  builtinNames = ["bars" "session-manager"];
+  builtinNames = ["bars" "configuration" "session-manager"];
   builtinPlugins = buildWasm builtinNames (builtins.concatMap (name: ["--package" name]) builtinNames) {
     pname = "zellij-builtin-plugins";
     inherit (stockUnwrapped) version src cargoDeps;
